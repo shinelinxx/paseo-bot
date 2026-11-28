@@ -197,6 +197,7 @@ const GENERIC_WORKSPACE_KEYWORDS = new Set([
   "users",
   "company",
   "agent",
+  "paseo",
 ]);
 
 function extractWorkspaceKeywordsFromLabel(label: string): string[] {
@@ -289,7 +290,7 @@ export function extractMemoryWorkspaceHints(
 
   // 1. Direct map lines: `- **Label**：~/path` or `- Label: /Users/...`
   const lineRe =
-    /^\s*[-*]\s+\*{0,2}([^：:\n`]{2,64}?)\*{0,2}\s*[：:]\s*`?((?:~\/|\/Users\/|\/home\/|\/opt\/)[^`\s（()）,，。；;]+)`?/gm;
+    /^\s*[-*]\s+\*{0,2}([^：:\n`]{2,64}?)\*{0,2}\s*[：:]\s*`?((?:~\/|\/Users\/|\/home\/|\/opt\/|\/var\/|\/tmp\/|\/private\/)[^`\s（()）,，。；;]+)`?/gm;
   let match: RegExpExecArray | null;
   while ((match = lineRe.exec(memoryContent)) !== null) {
     upsertHint(match[1], match[2]);
@@ -304,7 +305,7 @@ export function extractMemoryWorkspaceHints(
     if (!headingMatch) continue;
     const heading = headingMatch[1].trim();
     const anchoredMatch =
-      /(?:在|本地路径|工作区|目录)\s*[：:]?\s*`((?:~\/|\/Users\/|\/home\/|\/opt\/)[^`\s（()）,，。；;]+)`/.exec(
+      /(?:在|本地路径|工作区|目录)\s*[：:]?\s*`((?:~\/|\/Users\/|\/home\/|\/opt\/|\/var\/|\/tmp\/|\/private\/)[^`\s（()）,，。；;]+)`/.exec(
         line,
       );
     if (anchoredMatch) {
@@ -312,7 +313,9 @@ export function extractMemoryWorkspaceHints(
       continue;
     }
     const pathMatches = [
-      ...line.matchAll(/`((?:~\/|\/Users\/|\/home\/|\/opt\/)[^`\s（()）,，。；;]+)`/g),
+      ...line.matchAll(
+        /`((?:~\/|\/Users\/|\/home\/|\/opt\/|\/var\/|\/tmp\/|\/private\/)[^`\s（()）,，。；;]+)`/g,
+      ),
     ];
     if (pathMatches.length === 1) {
       upsertHint(heading, pathMatches[0][1]);
@@ -327,7 +330,7 @@ export function extractMemoryWorkspaceHints(
 }
 
 const PASEO_BOT_REPO_INTENT_RE =
-  /(?:插件|源码|代码|仓库|逻辑|修复|bug|重构|前端|后端|气泡|抽屉|模型切换|单测|测试|typecheck|engine\.ts|router\.ts|intent\.ts|tools\.ts|总舵|总控|派给|交给)/iu;
+  /(?:插件|源码|代码|仓库|逻辑|修复|bug|重构|优化|交互|性能|配置|设置|样式|界面|功能|升级|模块|面板|前端|后端|气泡|抽屉|模型切换|单测|测试|typecheck|engine\.ts|router\.ts|intent\.ts|tools\.ts|总舵|总控|派给|交给)/iu;
 
 export function inferWorkspaceAndWatchPath(
   intent: string,
@@ -337,20 +340,12 @@ export function inferWorkspaceAndWatchPath(
 ): { cwd: string; watchPath?: string } {
   const resolvedDefault = path.resolve(expandHomePath(defaultCwd));
 
-  const pathMatch = /(?:^|\s)((?:~\/|\/Users\/|\/home\/|\/tmp\/|\/var\/|\/opt\/)[^\s,，。；;'"`]+)/.exec(
+  const pathMatch = /(?:^|\s)((?:~\/|\/Users\/|\/home\/|\/tmp\/|\/var\/|\/opt\/|\/private\/)[^\s,，。；;'"`]+)/.exec(
     intent,
   );
   if (pathMatch) {
     const resolved = expandHomePath(pathMatch[1]);
     return { cwd: resolved, watchPath: resolved };
-  }
-
-  const homeDocs = path.join(os.homedir(), "Documents");
-  if (
-    /\bpaseo[-_]bot\b/i.test(intent) ||
-    (/\bpaseo\s+bot\b/i.test(intent) && PASEO_BOT_REPO_INTENT_RE.test(intent))
-  ) {
-    return { cwd: path.join(homeDocs, "paseo", "paseo-bot") };
   }
 
   // Merge known workspaces and MEMORY.md workspace map hints into unified candidates
@@ -377,9 +372,7 @@ export function inferWorkspaceAndWatchPath(
     addCandidate(hint.cwd, hint.label, hint.keywords);
   }
 
-  const lowerIntent = intent
-    .toLowerCase()
-    .replace(/\bpaseo\s+bot\b/gi, " ");
+  const lowerIntent = intent.toLowerCase();
   let bestCwd: string | null = null;
   let bestScore = 0;
 
@@ -393,7 +386,8 @@ export function inferWorkspaceAndWatchPath(
       } else if (
         spacedBase !== base &&
         spacedBase.length >= 5 &&
-        lowerIntent.includes(spacedBase)
+        lowerIntent.includes(spacedBase) &&
+        (base !== "paseo-bot" || PASEO_BOT_REPO_INTENT_RE.test(intent))
       ) {
         score = Math.max(score, 95 + spacedBase.length);
       }
@@ -435,6 +429,14 @@ export function inferWorkspaceAndWatchPath(
       return { cwd: bestCwd, watchPath: path.join(bestCwd, "00-Inbox") };
     }
     return { cwd: bestCwd };
+  }
+
+  const homeDocs = path.join(os.homedir(), "Documents");
+  if (
+    /\bpaseo[-_]bot\b/i.test(intent) ||
+    (/\bpaseo\s+bot\b/i.test(intent) && PASEO_BOT_REPO_INTENT_RE.test(intent))
+  ) {
+    return { cwd: path.join(homeDocs, "paseo", "paseo-bot") };
   }
 
   // Match ~/Documents/<ProjectName> when an explicit CamelCase/hyphenated project name is mentioned

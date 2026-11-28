@@ -2091,6 +2091,7 @@ test("AI Company Coordinator ('总控') discovery & direct routing across chat, 
 
   // 4. End-to-end ProactiveEngine verification
   const tmpRoot = await fs.mkdtemp(path.join(os.tmpdir(), "paseo-company-coord-"));
+  let engine: ProactiveEngine | undefined;
   try {
     const homeDir = path.join(tmpRoot, "KnowledgeBase");
     const mpDir = path.join(tmpRoot, "MoneyPrinter");
@@ -2131,7 +2132,7 @@ test("AI Company Coordinator ('总控') discovery & direct routing across chat, 
     );
 
     const store = new BotStateStore(tmpRoot);
-    const engine = new ProactiveEngine({ store });
+    engine = new ProactiveEngine({ store });
 
     const hooks = new Map<string, (ev: any, ctx: any) => Promise<void>>();
     const fakeServer = {
@@ -2147,6 +2148,8 @@ test("AI Company Coordinator ('总控') discovery & direct routing across chat, 
       memoryFilePath: memPath,
       desktopNotify: false,
       webhookEnabled: false,
+      autoRenameOnFirstTurn: false,
+      duplicateSessionHintOnCreate: false,
     };
     const fakeSettingsHandle = {
       read: async () => ({ status: "ready" as const, values: settingsValues }),
@@ -2483,9 +2486,8 @@ test("AI Company Coordinator ('总控') discovery & direct routing across chat, 
     assert.equal(plainWorker.cwd, plainDir);
     assert.equal(plainWorker.pendingCoordinatorReport, undefined);
     assert.equal(spawnedWorkers, 3);
-
-    await engine.stop();
   } finally {
+    await engine?.stop().catch(() => undefined);
     await fs.rm(tmpRoot, { recursive: true, force: true });
   }
 });

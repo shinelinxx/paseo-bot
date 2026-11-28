@@ -5464,7 +5464,7 @@ export class ProactiveEngine {
       title: `Bot Worker · ${input.title}`,
       prompt: input.prompt,
       images: input.images,
-      background: true,
+      background: false,
       labels: {
         "paseo-bot/role": "worker",
         "paseo-bot/worker-id": workerId,

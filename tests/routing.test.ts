@@ -2648,7 +2648,7 @@ test("reconcileWorkersWithPaseo & reconcileOrphanThinkingAcks stop stuck thinkin
   }
 });
 
-test("Bot-spawned Chief, Wish, and Delegated Worker sessions always set background: true so they stay out of sidebar Tasks", async () => {
+test("Bot-spawned Chief & Wish stay background: true while Delegated Workers are visible in sidebar (background: false)", async () => {
   const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), "paseo-bg-agents-"));
   let engine: ProactiveEngine | undefined;
   try {
@@ -2732,15 +2732,14 @@ test("Bot-spawned Chief, Wish, and Delegated Worker sessions always set backgrou
     await engine.delegateTask({ title: "隔离实验", cwd: tmpDir, prompt: "Run experiment", isolation: "worktree" });
 
     assert.equal(createdAgents.length, 4);
-    for (const entry of createdAgents) {
-      assert.equal(
-        entry.background,
-        true,
-        `expected background: true for Bot-spawned agent "${entry.title}" (${JSON.stringify(entry.labels)})`,
-      );
-    }
+    // Chief & Wish stay hidden in background
+    assert.equal(createdAgents[0]!.background, true, "ensureChiefBot should stay background: true");
+    assert.equal(createdAgents[1]!.background, true, "submitWish should stay background: true");
+    // Delegated Workers (local & worktree) stay visible in sidebar Tasks
+    assert.equal(createdAgents[2]!.background, false, "delegateTask (local) should be visible in sidebar (background: false)");
+    assert.equal(createdAgents[3]!.background, false, "delegateTask (worktree) should be visible in sidebar (background: false)");
     assert.equal(createdWorkspaces.length, 1);
-    assert.equal(createdWorkspaces[0]!.background, true);
+    assert.equal(createdWorkspaces[0]!.background, undefined);
   } finally {
     await engine?.stop().catch(() => undefined);
     await fs.rm(tmpDir, { recursive: true, force: true });

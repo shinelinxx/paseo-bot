@@ -2613,6 +2613,35 @@ test("reconcileWorkersWithPaseo & reconcileOrphanThinkingAcks stop stuck thinkin
     );
     assert.ok(recovered, "attachPaseo reconcile should automatically recover final assistant reply from completed worker timeline");
     assert.match(recovered!.text, /40 项/);
+
+    // In-flight ack (dispatchTwoBeatExecution launching an agent before worker record is persisted)
+    // MUST NOT be falsely marked as restart-interrupted by reconcileOrphanThinkingAcks!
+    await store.mutate((draft) => {
+      draft.messages.push({
+        id: "msg_ack_inflight",
+        createdAt: new Date().toISOString(),
+        role: "assistant",
+        kind: "ack",
+        text: "我先帮你核查一下，确认清楚后马上回复你。",
+        images: [],
+        links: [],
+        quickActions: [],
+        tier: "L2",
+        status: "thinking",
+        unread: false,
+      });
+    });
+    (engine as unknown as { inFlightChatAckIds: Set<string> }).inFlightChatAckIds.add(
+      "msg_ack_inflight",
+    );
+    const healedDuringLaunch = await engine.reconcileOrphanThinkingAcks();
+    assert.equal(healedDuringLaunch, 0);
+    const inflightAck = store.get().messages.find((m) => m.id === "msg_ack_inflight")!;
+    assert.equal(inflightAck.status, "thinking");
+    assert.equal(inflightAck.text, "我先帮你核查一下，确认清楚后马上回复你。");
+    (engine as unknown as { inFlightChatAckIds: Set<string> }).inFlightChatAckIds.delete(
+      "msg_ack_inflight",
+    );
   } finally {
     await engine?.stop().catch(() => undefined);
     await fs.rm(tmpDir, { recursive: true, force: true });

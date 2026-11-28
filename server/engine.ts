@@ -243,6 +243,7 @@ export class ProactiveEngine {
   private readonly l1Escalations = new Map<string, RecordedL1Escalation>();
   private readonly chatManagedAgentRuns = new Set<string>();
   private readonly activeChatExecPromises = new Set<Promise<void>>();
+  private readonly inFlightChatAckIds = new Set<string>();
   private ensureL1InFlight: Promise<{
     handle: ReturnType<PaseoApi["agents"]["ref"]>;
     modelUsed: string;
@@ -4210,6 +4211,7 @@ export class ProactiveEngine {
     for (let i = 0; i < state.messages.length; i += 1) {
       const msg = state.messages[i];
       if (msg.kind !== "ack" || msg.status !== "thinking") continue;
+      if (this.inFlightChatAckIds.has(msg.id)) continue;
 
       const linkAgentId = msg.links
         ?.map((l) => l.url.match(/^paseo:\/\/agent\/(.+)$/)?.[1])
@@ -4349,6 +4351,7 @@ export class ProactiveEngine {
       return;
     }
 
+    this.inFlightChatAckIds.add(params.ackMessageId);
     const bgPromise = (async () => {
       const startMs = Date.now();
       let execHandleId: string | undefined;
@@ -4681,6 +4684,7 @@ export class ProactiveEngine {
           .catch(() => undefined);
         await this.broadcastSnapshot();
       } finally {
+        this.inFlightChatAckIds.delete(params.ackMessageId);
         if (execHandleId) {
           this.chatManagedAgentRuns.delete(execHandleId);
         }

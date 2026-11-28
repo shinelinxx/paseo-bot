@@ -2647,3 +2647,102 @@ test("reconcileWorkersWithPaseo & reconcileOrphanThinkingAcks stop stuck thinkin
     await fs.rm(tmpDir, { recursive: true, force: true });
   }
 });
+
+test("Bot-spawned Chief, Wish, and Delegated Worker sessions always set background: true so they stay out of sidebar Tasks", async () => {
+  const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), "paseo-bg-agents-"));
+  let engine: ProactiveEngine | undefined;
+  try {
+    const store = new BotStateStore(tmpDir);
+    await store.load();
+    engine = new ProactiveEngine({ store });
+    (engine as unknown as { settings: typeof DEFAULT_BOT_SETTINGS }).settings = {
+      ...DEFAULT_BOT_SETTINGS,
+      homeCwd: tmpDir,
+      chiefProvider: "antigravity/gemini-4-neon",
+      defaultWorkerProvider: "antigravity/gemini-4-neon",
+      desktopNotify: false,
+      webhookEnabled: false,
+    };
+
+    const createdAgents: Array<{ title?: string; background?: boolean; labels?: Record<string, string> }> = [];
+    const createdWorkspaces: Array<{ title?: string; background?: boolean }> = [];
+    let seq = 0;
+
+    const makeWorkspace = (wsId: string) => ({
+      id: wsId,
+      agents: {
+        create: async (opts: { title?: string; background?: boolean; labels?: Record<string, string> }) => {
+          seq += 1;
+          createdAgents.push({
+            title: opts.title,
+            background: opts.background,
+            labels: opts.labels,
+          });
+          return {
+            id: `agt_bg_${seq}`,
+            workspaceId: wsId,
+            refresh: async () => ({ agent: { id: `agt_bg_${seq}`, status: "running", background: opts.background } }),
+          };
+        },
+      },
+    });
+
+    const fakePaseo = {
+      providers: {
+        list: async () => ({
+          entries: [
+            {
+              id: "antigravity",
+              available: true,
+              modes: [{ id: "auto", label: "Auto" }],
+            },
+          ],
+        }),
+        listModels: async () => ({
+          models: [{ id: "gemini-4-neon", label: "Gemini 4 Neon" }],
+        }),
+      },
+      workspaces: {
+        open: async () => makeWorkspace("wks_main"),
+        create: async (opts: { title?: string; background?: boolean }) => {
+          createdWorkspaces.push({ title: opts.title, background: opts.background });
+          return makeWorkspace(`wks_wt_${createdWorkspaces.length}`);
+        },
+        list: async () => ({ entries: [] }),
+      },
+      agents: {
+        list: async () => ({ entries: [] }),
+        ref: (id: string) => ({
+          id,
+          refresh: async () => ({ agent: { id, status: "idle", background: true } }),
+          send: async () => undefined,
+        }),
+      },
+    };
+
+    (engine as unknown as { paseo: unknown }).paseo = fakePaseo;
+
+    // 1. ensureChiefBot
+    await engine.ensureChiefBot({ reset: true });
+    // 2. submitWish (sync path)
+    await engine.submitWish({ wish: "检查一下今日状态", cwd: tmpDir, asyncLaunch: false });
+    // 3. delegateTask (local standalone worker)
+    await engine.delegateTask({ title: "本地排查", cwd: tmpDir, prompt: "Inspect logs", isolation: "local" });
+    // 4. delegateTask (worktree standalone worker)
+    await engine.delegateTask({ title: "隔离实验", cwd: tmpDir, prompt: "Run experiment", isolation: "worktree" });
+
+    assert.equal(createdAgents.length, 4);
+    for (const entry of createdAgents) {
+      assert.equal(
+        entry.background,
+        true,
+        `expected background: true for Bot-spawned agent "${entry.title}" (${JSON.stringify(entry.labels)})`,
+      );
+    }
+    assert.equal(createdWorkspaces.length, 1);
+    assert.equal(createdWorkspaces[0]!.background, true);
+  } finally {
+    await engine?.stop().catch(() => undefined);
+    await fs.rm(tmpDir, { recursive: true, force: true });
+  }
+});

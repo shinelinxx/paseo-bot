@@ -3442,6 +3442,7 @@ export class ProactiveEngine {
           ].join("\n"),
         },
         title: "Paseo Bot",
+        background: true,
         labels: {
           "paseo-bot/role": "chief",
         },
@@ -3749,6 +3750,7 @@ export class ProactiveEngine {
               title: baseLabel,
               prompt: wishPrompt,
               ...(attachedImages.length > 0 ? { images: attachedImages } : {}),
+              background: true,
               labels: {
                 "paseo-bot/role": "chief",
                 "paseo-bot/wish-id": wishWorkerId,
@@ -3828,6 +3830,7 @@ export class ProactiveEngine {
         title: baseLabel,
         prompt: wishPrompt,
         ...(attachedImages.length > 0 ? { images: attachedImages } : {}),
+        background: true,
         labels: {
           "paseo-bot/role": "chief",
           "paseo-bot/wish-id": wishWorkerId,
@@ -3913,6 +3916,7 @@ export class ProactiveEngine {
     const workspace = params.useWorktree
       ? await paseo.workspaces.create({
           title: params.title,
+          ...(params.background ? { background: true } : {}),
           source: {
             kind: "worktree",
             cwd: params.cwd,
@@ -5460,6 +5464,7 @@ export class ProactiveEngine {
       title: `Bot Worker · ${input.title}`,
       prompt: input.prompt,
       images: input.images,
+      background: true,
       labels: {
         "paseo-bot/role": "worker",
         "paseo-bot/worker-id": workerId,

@@ -4,7 +4,9 @@ import {
   type PluginSurfaceProps,
 } from "@getpaseo/plugin/client";
 import {
+  Icon,
   Loading,
+  Modal,
   SettingsAction,
   SettingsCard,
   SettingsInput,
@@ -14,7 +16,7 @@ import {
   useToast,
 } from "@getpaseo/plugin/client/ui";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { StyleSheet, Text, View } from "react-native";
+import { Pressable, StyleSheet, Text, TextInput, View } from "react-native";
 import {
   listModelsRpc,
   updateButlerProfileRpc,
@@ -31,13 +33,83 @@ const WISH_MODE_OPTIONS = [
 const styles = StyleSheet.create({
   errorWrap: { padding: 16, gap: 12 },
   container: { gap: 20 },
+  pickerContent: {
+    paddingHorizontal: 0,
+    paddingVertical: 0,
+  },
+  pickerSearchBar: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 8,
+    paddingHorizontal: 14,
+    paddingVertical: 10,
+    borderBottomWidth: 1,
+  },
+  pickerSearchInput: {
+    flex: 1,
+    fontSize: 15,
+    paddingVertical: 4,
+  },
+  pickerIconBtn: {
+    padding: 6,
+  },
+  pickerRow: {
+    flexDirection: "row",
+    alignItems: "center",
+    justifyContent: "space-between",
+    gap: 10,
+    paddingHorizontal: 16,
+    paddingVertical: 13,
+  },
+  pickerRowLeft: {
+    flex: 1,
+    minWidth: 0,
+    gap: 2,
+  },
+  pickerPrimary: {
+    fontSize: 15,
+    fontWeight: "500",
+  },
+  pickerSecondary: {
+    fontSize: 12,
+  },
+  pickerEmpty: {
+    padding: 24,
+    alignItems: "center",
+  },
 });
+
+type ModelSettingKey =
+  | "fastProvider"
+  | "fastFallbackProvider"
+  | "execProvider"
+  | "deepProvider"
+  | "chiefProvider"
+  | "scoutProvider"
+  | "defaultWorkerProvider";
+
+function formatModelDisplayLabel(
+  providers: readonly CatalogProvider[],
+  value: string,
+): string {
+  const clean = value.trim();
+  if (!clean) return "选择模型";
+  for (const prov of providers) {
+    for (const m of prov.models) {
+      if (`${prov.id}/${m.id}` === clean) {
+        return m.label || m.id;
+      }
+    }
+  }
+  const slashIdx = clean.indexOf("/");
+  return slashIdx >= 0 ? clean.slice(slashIdx + 1) : clean;
+}
 
 function buildModelSelectOptions(
   providers: readonly CatalogProvider[],
   currentVal: string,
-): Array<{ label: string; value: string }> {
-  const options: Array<{ label: string; value: string }> = [];
+): Array<{ label: string; sublabel: string; value: string }> {
+  const options: Array<{ label: string; sublabel: string; value: string }> = [];
   const seen = new Set<string>();
   for (const prov of providers) {
     for (const m of prov.models) {
@@ -46,6 +118,7 @@ function buildModelSelectOptions(
       seen.add(pair);
       options.push({
         label: `${prov.label} · ${m.label}`,
+        sublabel: pair,
         value: pair,
       });
     }
@@ -53,6 +126,7 @@ function buildModelSelectOptions(
   if (currentVal && !seen.has(currentVal)) {
     options.unshift({
       label: currentVal,
+      sublabel: currentVal,
       value: currentVal,
     });
   }
@@ -66,6 +140,12 @@ export function BotSettingsScreen({ theme }: PluginSurfaceProps) {
   const toast = useToast();
   const [draft, setDraft] = useState<BotSettings | null>(null);
   const [catalogProviders, setCatalogProviders] = useState<CatalogProvider[]>([]);
+  const [catalogLoading, setCatalogLoading] = useState(false);
+  const [activePicker, setActivePicker] = useState<{
+    field: ModelSettingKey;
+    title: string;
+  } | null>(null);
+  const [pickerQuery, setPickerQuery] = useState("");
   const lastRevisionRef = useRef<string | null>(null);
 
   const readyValues = settings.status === "ready" ? settings.values : null;
@@ -78,11 +158,24 @@ export function BotSettingsScreen({ theme }: PluginSurfaceProps) {
     }
   }, [readyRevision, readyValues]);
 
+  const refreshCatalog = useCallback(
+    async (force: boolean) => {
+      setCatalogLoading(true);
+      try {
+        const res = await listModels({ refresh: force });
+        setCatalogProviders(res.providers);
+      } catch {
+        // Ignore refresh error
+      } finally {
+        setCatalogLoading(false);
+      }
+    },
+    [listModels],
+  );
+
   useEffect(() => {
-    void listModels({ refresh: false })
-      .then((res) => setCatalogProviders(res.providers))
-      .catch(() => undefined);
-  }, [listModels]);
+    void refreshCatalog(false);
+  }, [refreshCatalog]);
 
   const patchImmediate = useCallback(
     async (patch: Partial<BotSettings>) => {
@@ -124,45 +217,22 @@ export function BotSettingsScreen({ theme }: PluginSurfaceProps) {
 
   const current = draft ?? (settings.status === "ready" ? settings.values : null);
 
-  const fastOptions = useMemo(
-    () =>
-      current ? buildModelSelectOptions(catalogProviders, current.fastProvider) : [],
-    [catalogProviders, current?.fastProvider],
-  );
-  const fastFallbackOptions = useMemo(
-    () =>
-      current
-        ? buildModelSelectOptions(catalogProviders, current.fastFallbackProvider)
-        : [],
-    [catalogProviders, current?.fastFallbackProvider],
-  );
-  const execOptions = useMemo(
-    () =>
-      current ? buildModelSelectOptions(catalogProviders, current.execProvider) : [],
-    [catalogProviders, current?.execProvider],
-  );
-  const deepOptions = useMemo(
-    () =>
-      current ? buildModelSelectOptions(catalogProviders, current.deepProvider) : [],
-    [catalogProviders, current?.deepProvider],
-  );
-  const chiefOptions = useMemo(
-    () =>
-      current ? buildModelSelectOptions(catalogProviders, current.chiefProvider) : [],
-    [catalogProviders, current?.chiefProvider],
-  );
-  const scoutOptions = useMemo(
-    () =>
-      current ? buildModelSelectOptions(catalogProviders, current.scoutProvider) : [],
-    [catalogProviders, current?.scoutProvider],
-  );
-  const workerOptions = useMemo(
-    () =>
-      current
-        ? buildModelSelectOptions(catalogProviders, current.defaultWorkerProvider)
-        : [],
-    [catalogProviders, current?.defaultWorkerProvider],
-  );
+  const openModelPicker = useCallback((field: ModelSettingKey, title: string) => {
+    setPickerQuery("");
+    setActivePicker({ field, title });
+  }, []);
+
+  const activePickerValue = activePicker && current ? current[activePicker.field] : "";
+  const activePickerOptions = useMemo(() => {
+    if (!activePicker || !current) return [];
+    const all = buildModelSelectOptions(catalogProviders, activePickerValue);
+    const q = pickerQuery.trim().toLowerCase();
+    if (!q) return all;
+    return all.filter(
+      (opt) =>
+        opt.label.toLowerCase().includes(q) || opt.sublabel.toLowerCase().includes(q),
+    );
+  }, [activePicker, activePickerValue, catalogProviders, current, pickerQuery]);
 
   if (settings.status === "loading") {
     return <Loading />;
@@ -231,33 +301,34 @@ export function BotSettingsScreen({ theme }: PluginSurfaceProps) {
         <SettingsCard>
           {hasCatalog ? (
             <>
-              <SettingsSelect
+              <SettingsAction
                 label="L1 极速秒回模型"
                 hint="用于日常寒暄、轻量问答、一句话改记忆与停提醒，追求毫秒级响应。"
-                value={current.fastProvider}
-                options={fastOptions}
-                onValueChange={(v) => void patchImmediate({ fastProvider: v })}
+                actionLabel={formatModelDisplayLabel(catalogProviders, current.fastProvider)}
+                onPress={() => openModelPicker("fastProvider", "选择 L1 极速秒回模型")}
               />
-              <SettingsSelect
+              <SettingsAction
                 label="L1 极速备选模型"
                 hint="当 L1 主选模型限流或不可用时自动无缝切换。"
-                value={current.fastFallbackProvider}
-                options={fastFallbackOptions}
-                onValueChange={(v) => void patchImmediate({ fastFallbackProvider: v })}
+                actionLabel={formatModelDisplayLabel(
+                  catalogProviders,
+                  current.fastFallbackProvider,
+                )}
+                onPress={() =>
+                  openModelPicker("fastFallbackProvider", "选择 L1 极速备选模型")
+                }
               />
-              <SettingsSelect
+              <SettingsAction
                 label="L2 主力查证模型"
                 hint="用于调用工具/MCP 核查（邮箱、Cloudflare、工作区状态）与跨目录派活。"
-                value={current.execProvider}
-                options={execOptions}
-                onValueChange={(v) => void patchImmediate({ execProvider: v })}
+                actionLabel={formatModelDisplayLabel(catalogProviders, current.execProvider)}
+                onPress={() => openModelPicker("execProvider", "选择 L2 主力查证模型")}
               />
-              <SettingsSelect
+              <SettingsAction
                 label="L3 深度思考模型"
                 hint="仅在开启「深度思考 · L3」或复杂规划、架构决策与长文深析时按需调用。"
-                value={current.deepProvider}
-                options={deepOptions}
-                onValueChange={(v) => void patchImmediate({ deepProvider: v })}
+                actionLabel={formatModelDisplayLabel(catalogProviders, current.deepProvider)}
+                onPress={() => openModelPicker("deepProvider", "选择 L3 深度思考模型")}
               />
             </>
           ) : (
@@ -404,26 +475,30 @@ export function BotSettingsScreen({ theme }: PluginSurfaceProps) {
         <SettingsCard>
           {hasCatalog ? (
             <>
-              <SettingsSelect
+              <SettingsAction
                 label="斜杠 /wish 主会话默认模型"
                 hint="用于 /wish 命令直派新会话；追问已有会话时会自动沿用原会话模型。"
-                value={current.chiefProvider}
-                options={chiefOptions}
-                onValueChange={(v) => void patchImmediate({ chiefProvider: v })}
+                actionLabel={formatModelDisplayLabel(catalogProviders, current.chiefProvider)}
+                onPress={() =>
+                  openModelPicker("chiefProvider", "选择斜杠 /wish 主会话默认模型")
+                }
               />
-              <SettingsSelect
+              <SettingsAction
                 label="后台规则巡检模型"
                 hint="用于运行定时检查与目录差量监听。"
-                value={current.scoutProvider}
-                options={scoutOptions}
-                onValueChange={(v) => void patchImmediate({ scoutProvider: v })}
+                actionLabel={formatModelDisplayLabel(catalogProviders, current.scoutProvider)}
+                onPress={() => openModelPicker("scoutProvider", "选择后台规则巡检模型")}
               />
-              <SettingsSelect
+              <SettingsAction
                 label="跨工作区子任务默认模型"
                 hint="用于后台子任务委托（delegate_task）。"
-                value={current.defaultWorkerProvider}
-                options={workerOptions}
-                onValueChange={(v) => void patchImmediate({ defaultWorkerProvider: v })}
+                actionLabel={formatModelDisplayLabel(
+                  catalogProviders,
+                  current.defaultWorkerProvider,
+                )}
+                onPress={() =>
+                  openModelPicker("defaultWorkerProvider", "选择跨工作区子任务默认模型")
+                }
               />
             </>
           ) : (
@@ -522,6 +597,109 @@ export function BotSettingsScreen({ theme }: PluginSurfaceProps) {
           />
         </SettingsCard>
       </SettingsSection>
+
+      {activePicker ? (
+        <Modal
+          title={activePicker.title}
+          open
+          onOpenChange={(next) => {
+            if (!next) setActivePicker(null);
+          }}
+        >
+          <Modal.Content contentContainerStyle={styles.pickerContent}>
+            <View
+              style={[
+                styles.pickerSearchBar,
+                { borderBottomColor: theme.colors.border },
+              ]}
+            >
+              <Icon name="Search" size={16} color={theme.colors.foregroundMuted} />
+              <TextInput
+                value={pickerQuery}
+                onChangeText={setPickerQuery}
+                placeholder="搜索模型（如 neon / carbon / flash）"
+                placeholderTextColor={theme.colors.foregroundMuted}
+                style={[styles.pickerSearchInput, { color: theme.colors.foreground }]}
+              />
+              {pickerQuery.length > 0 ? (
+                <Pressable
+                  accessibilityRole="button"
+                  onPress={() => setPickerQuery("")}
+                  style={styles.pickerIconBtn}
+                >
+                  <Icon name="X" size={15} color={theme.colors.foregroundMuted} />
+                </Pressable>
+              ) : null}
+              <Pressable
+                accessibilityRole="button"
+                disabled={catalogLoading}
+                onPress={() => void refreshCatalog(true)}
+                style={[
+                  styles.pickerIconBtn,
+                  { opacity: catalogLoading ? 0.4 : 0.85 },
+                ]}
+              >
+                <Icon name="RefreshCw" size={15} color={theme.colors.foregroundMuted} />
+              </Pressable>
+            </View>
+
+            {activePickerOptions.length === 0 ? (
+              <View style={styles.pickerEmpty}>
+                <Text style={{ color: theme.colors.foregroundMuted, fontSize: 14 }}>
+                  未找到匹配的模型
+                </Text>
+              </View>
+            ) : (
+              activePickerOptions.map((opt) => {
+                const isSelected = opt.value === activePickerValue;
+                return (
+                  <Pressable
+                    key={opt.value}
+                    accessibilityRole="button"
+                    onPress={() => {
+                      const field = activePicker.field;
+                      setActivePicker(null);
+                      void patchImmediate({ [field]: opt.value });
+                    }}
+                    style={({ pressed }) => [
+                      styles.pickerRow,
+                      {
+                        backgroundColor: pressed
+                          ? theme.colors.surface1
+                          : "transparent",
+                      },
+                    ]}
+                  >
+                    <View style={styles.pickerRowLeft}>
+                      <Text
+                        numberOfLines={1}
+                        style={[
+                          styles.pickerPrimary,
+                          { color: theme.colors.foreground },
+                        ]}
+                      >
+                        {opt.label}
+                      </Text>
+                      <Text
+                        numberOfLines={1}
+                        style={[
+                          styles.pickerSecondary,
+                          { color: theme.colors.foregroundMuted },
+                        ]}
+                      >
+                        {opt.sublabel}
+                      </Text>
+                    </View>
+                    {isSelected ? (
+                      <Icon name="Check" size={17} color={theme.colors.foreground} />
+                    ) : null}
+                  </Pressable>
+                );
+              })
+            )}
+          </Modal.Content>
+        </Modal>
+      ) : null}
     </View>
   );
 }

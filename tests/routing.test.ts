@@ -2491,3 +2491,130 @@ test("AI Company Coordinator ('总控') discovery & direct routing across chat, 
     await fs.rm(tmpRoot, { recursive: true, force: true });
   }
 });
+
+test("reconcileWorkersWithPaseo & reconcileOrphanThinkingAcks stop stuck thinking acks and recover completed reply after reload", async () => {
+  const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), "paseo-stuck-ack-"));
+  let engine: ProactiveEngine | undefined;
+  try {
+    const store = new BotStateStore(tmpDir);
+    await store.load();
+    await store.mutate((draft) => {
+      draft.messages.push(
+        {
+          id: "msg_user_1",
+          createdAt: "2026-11-28T09:52:00.000Z",
+          role: "user",
+          kind: "chat",
+          text: "帮我加一个总控路由逻辑",
+          images: [],
+          links: [],
+          quickActions: [],
+          status: "done",
+          unread: false,
+        },
+        {
+          id: "msg_ack_1",
+          createdAt: "2026-11-28T09:52:01.000Z",
+          role: "assistant",
+          kind: "ack",
+          text: "我马上深入查看代码并实现。",
+          images: [],
+          links: [{ label: "查看实时进度", url: "paseo://agent/agt_exec_done", kind: "agent" }],
+          quickActions: [],
+          tier: "L2",
+          status: "thinking",
+          replyToMessageId: "msg_user_1",
+          agentId: "agt_exec_done",
+          unread: false,
+        },
+      );
+      draft.workers.unshift({
+        id: "exec_msg_ack_1",
+        agentId: "agt_exec_done",
+        title: "帮我加一个总控路由逻辑",
+        cwd: tmpDir,
+        provider: "antigravity/gemini-4-carbon",
+        isolation: "local",
+        status: "completed",
+        goal: "帮我加一个总控路由逻辑",
+        notifyChiefOnFinish: false,
+        createdAt: "2026-11-28T09:52:01.000Z",
+        updatedAt: "2026-11-28T10:15:00.000Z",
+      });
+    });
+
+    engine = new ProactiveEngine({ store });
+    const fakeServer = { addHook: () => () => undefined } as unknown as PluginServerContext;
+    const fakeSettingsHandle = {
+      read: async () => ({
+        status: "ready" as const,
+        values: {
+          ...DEFAULT_BOT_SETTINGS,
+          homeCwd: tmpDir,
+          memoryFilePath: path.join(tmpDir, "MEMORY.md"),
+          desktopNotify: false,
+          webhookEnabled: false,
+        },
+      }),
+      subscribe: () => () => undefined,
+    };
+
+    const mockPaseo = {
+      workspaces: { list: async () => ({ entries: [] }) },
+      agents: {
+        ref: (id: string) => ({
+          id,
+          refresh: async () => ({
+            agent: { id, status: "idle", archivedAt: null },
+            project: null,
+          }),
+          timeline: {
+            refetch: async () => ({
+              entries: [
+                {
+                  turnId: "t1",
+                  item: {
+                    type: "assistant_message",
+                    text: "已经实现并验证通过，**40 项**单测全部绿灯。",
+                  },
+                },
+              ],
+            }),
+          },
+        }),
+      },
+    } as unknown as PaseoApi;
+
+    await engine.start(fakeServer, fakeSettingsHandle as never);
+    // Before attachPaseo, ack is already marked done (not overwritten with error) because worker is completed
+    const ackAfterStart = store.get().messages.find((m) => m.id === "msg_ack_1")!;
+    assert.equal(ackAfterStart.status, "done");
+    assert.deepEqual(ackAfterStart.links, []);
+    assert.equal(ackAfterStart.text, "我马上深入查看代码并实现。");
+
+    // Re-stage a running worker that finishes while plugin attaches -> recovers reply & stops thinking!
+    await store.mutate((draft) => {
+      const ack = draft.messages.find((m) => m.id === "msg_ack_1")!;
+      ack.status = "thinking";
+      ack.links = [{ label: "查看实时进度", url: "paseo://agent/agt_exec_done", kind: "agent" }];
+      draft.workers[0].status = "running";
+    });
+
+    engine.attachPaseo(mockPaseo);
+    await new Promise((r) => setTimeout(r, 30));
+
+    const ackAfterReconcile = store.get().messages.find((m) => m.id === "msg_ack_1")!;
+    assert.equal(ackAfterReconcile.status, "done");
+    assert.deepEqual(ackAfterReconcile.links, []);
+    assert.equal(store.get().workers[0].status, "completed");
+
+    const recovered = store.get().messages.find(
+      (m) => m.role === "assistant" && m.kind === "chat" && m.replyToMessageId === "msg_ack_1",
+    );
+    assert.ok(recovered, "attachPaseo reconcile should automatically recover final assistant reply from completed worker timeline");
+    assert.match(recovered!.text, /40 项/);
+  } finally {
+    await engine?.stop().catch(() => undefined);
+    await fs.rm(tmpDir, { recursive: true, force: true });
+  }
+});

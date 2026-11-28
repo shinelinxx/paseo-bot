@@ -531,6 +531,35 @@ export class ProactiveEngine {
     this.reportedTurnAgents.add(agentId);
   }
 
+  private isAckLinkedToAgent(
+    msg: ChatMessage,
+    agentId: string,
+    workerId?: string,
+  ): boolean {
+    if (msg.kind !== "ack" || msg.status !== "thinking") return false;
+    if (msg.agentId && msg.agentId === agentId) return true;
+    if (workerId && workerId === `exec_${msg.id}`) return true;
+    return Boolean(msg.links?.some((l) => l.url === `paseo://agent/${agentId}`));
+  }
+
+  private async fetchRecoveredAssistantReply(
+    agentId: string,
+  ): Promise<{ text: string; details?: string; links: import("../shared/contracts.ts").ChatInlineLink[] } | null> {
+    if (!this.paseo || !agentId) return null;
+    try {
+      const tail = await this.paseo.agents
+        .ref(agentId)
+        .timeline.refetch({ direction: "tail", limit: 1, wholeTurns: true });
+      const rawReply = extractAssistantText((tail?.entries ?? []).map((e) => e.item)).trim();
+      if (!rawReply) return null;
+      const split = splitReplyIntoPreviewAndDetails(stripWorkOrderPrefix(rawReply));
+      const links = extractInlineLinksFromMarkdown(`${split.summary}\n${split.details ?? ""}`);
+      return { text: split.summary, details: split.details, links };
+    } catch {
+      return null;
+    }
+  }
+
   private async reconcileWorkersWithPaseo(force = false): Promise<void> {
     if (!this.paseo || this.stopped) return;
     const now = Date.now();
@@ -543,51 +572,66 @@ export class ProactiveEngine {
       const activeWorkers = state.workers.filter(
         (w) => w.status === "running" || w.status === "permission",
       );
-      if (activeWorkers.length === 0) return;
-
-      const checks = await Promise.all(
-        activeWorkers.map(async (w) => {
-          try {
-            const refreshed = await this.paseo!.agents.ref(w.agentId).refresh();
-            return { workerId: w.id, agentId: w.agentId, refreshed };
-          } catch {
-            return { workerId: w.id, agentId: w.agentId, refreshed: null };
-          }
-        }),
-      );
 
       let mutated = false;
-      const nowIso = new Date().toISOString();
-      await this.store.mutate((draft) => {
-        for (const { workerId, agentId, refreshed } of checks) {
-          const target = draft.workers.find((w) => w.id === workerId);
-          if (!target || (target.status !== "running" && target.status !== "permission")) {
-            continue;
-          }
-          let resolvedStatus: DelegatedWorker["status"] | null = null;
-          if (!refreshed || refreshed.agent.archivedAt) {
-            resolvedStatus = "archived";
-          } else if (
-            refreshed.agent.status === "idle" ||
-            refreshed.agent.status === "closed"
-          ) {
-            resolvedStatus = "completed";
-          } else if (refreshed.agent.status === "error") {
-            resolvedStatus = "failed";
-          }
+      if (activeWorkers.length > 0) {
+        const checks = await Promise.all(
+          activeWorkers.map(async (w) => {
+            try {
+              const refreshed = await this.paseo!.agents.ref(w.agentId).refresh();
+              return { workerId: w.id, agentId: w.agentId, refreshed };
+            } catch {
+              return { workerId: w.id, agentId: w.agentId, refreshed: null };
+            }
+          }),
+        );
 
-          if (resolvedStatus) {
-            target.status = resolvedStatus;
-            target.updatedAt = nowIso;
-            mutated = true;
-            for (const f of draft.feed) {
-              if (f.agentId === agentId && f.inProgress) {
-                f.inProgress = false;
+        const nowIso = new Date().toISOString();
+        await this.store.mutate((draft) => {
+          for (const { workerId, agentId, refreshed } of checks) {
+            const target = draft.workers.find((w) => w.id === workerId);
+            if (!target || (target.status !== "running" && target.status !== "permission")) {
+              continue;
+            }
+            let resolvedStatus: DelegatedWorker["status"] | null = null;
+            if (!refreshed || refreshed.agent.archivedAt) {
+              resolvedStatus = "archived";
+            } else if (
+              refreshed.agent.status === "idle" ||
+              refreshed.agent.status === "closed"
+            ) {
+              resolvedStatus = "completed";
+            } else if (refreshed.agent.status === "error") {
+              resolvedStatus = "failed";
+            }
+
+            if (resolvedStatus) {
+              target.status = resolvedStatus;
+              target.updatedAt = nowIso;
+              mutated = true;
+              for (const f of draft.feed) {
+                if (f.agentId === agentId && f.inProgress) {
+                  f.inProgress = false;
+                }
+              }
+              if (resolvedStatus === "failed") {
+                for (const m of draft.messages) {
+                  if (this.isAckLinkedToAgent(m, agentId, workerId)) {
+                    m.status = "error";
+                    m.links = [];
+                    m.unread = false;
+                  }
+                }
               }
             }
           }
-        }
-      });
+        });
+      }
+
+      const healedAcks = await this.reconcileOrphanThinkingAcks();
+      if (healedAcks > 0) {
+        mutated = true;
+      }
 
       if (mutated) {
         await this.broadcastSnapshot();
@@ -4147,24 +4191,34 @@ export class ProactiveEngine {
   async reconcileOrphanThinkingAcks(): Promise<number> {
     const state = await this.store.load();
     const activeWorkerIds = new Set<string>();
+    const completedWorkerAgentIds = new Set<string>();
+    const completedWorkerIds = new Set<string>();
     for (const w of state.workers) {
       if (w.status === "running" || w.status === "permission") {
         if (w.agentId) activeWorkerIds.add(w.agentId);
         if (w.id) activeWorkerIds.add(w.id);
+      } else if (w.status === "completed") {
+        if (w.agentId) completedWorkerAgentIds.add(w.agentId);
+        if (w.id) completedWorkerIds.add(w.id);
       }
     }
 
+    const doneAckIds = new Set<string>();
+    const completedRecoveryTargets: Array<{ ackId: string; agentId: string; tier?: RoutingTier; workspaceId?: string }> = [];
     const orphanAckIds = new Set<string>();
+
     for (let i = 0; i < state.messages.length; i += 1) {
       const msg = state.messages[i];
       if (msg.kind !== "ack" || msg.status !== "thinking") continue;
 
+      const linkAgentId = msg.links
+        ?.map((l) => l.url.match(/^paseo:\/\/agent\/(.+)$/)?.[1])
+        .find(Boolean);
+      const linkedAgentId = msg.agentId || linkAgentId;
+
       const linkedToActiveWorker = Boolean(
-        (msg.agentId && activeWorkerIds.has(msg.agentId)) ||
-          msg.links?.some((l) => {
-            const match = l.url.match(/^paseo:\/\/agent\/(.+)$/);
-            return Boolean(match?.[1] && activeWorkerIds.has(match[1]));
-          }),
+        (linkedAgentId && activeWorkerIds.has(linkedAgentId)) ||
+          activeWorkerIds.has(`exec_${msg.id}`),
       );
       if (linkedToActiveWorker) continue;
 
@@ -4187,23 +4241,83 @@ export class ProactiveEngine {
           }
         }
       }
+
       if (hasSubsequentReply) continue;
+
+      const linkedToCompletedWorker = Boolean(
+        (linkedAgentId && completedWorkerAgentIds.has(linkedAgentId)) ||
+          completedWorkerIds.has(`exec_${msg.id}`),
+      );
+      if (linkedToCompletedWorker) {
+        doneAckIds.add(msg.id);
+        if (linkedAgentId && this.paseo) {
+          completedRecoveryTargets.push({
+            ackId: msg.id,
+            agentId: linkedAgentId,
+            tier: msg.tier,
+            workspaceId: msg.workspaceId,
+          });
+        }
+        continue;
+      }
 
       orphanAckIds.add(msg.id);
     }
 
-    if (orphanAckIds.size === 0) return 0;
+    if (doneAckIds.size === 0 && orphanAckIds.size === 0) return 0;
 
+    const recoveredReplies = await Promise.all(
+      completedRecoveryTargets.map(async (target) => ({
+        ...target,
+        reply: await this.fetchRecoveredAssistantReply(target.agentId),
+      })),
+    );
+
+    const nowIso = new Date().toISOString();
     await this.store.mutate((draft) => {
       for (const m of draft.messages) {
-        if (orphanAckIds.has(m.id) && m.kind === "ack" && m.status === "thinking") {
+        if (m.kind !== "ack" || m.status !== "thinking") continue;
+        if (doneAckIds.has(m.id)) {
+          m.status = "done";
+          m.links = [];
+          m.unread = false;
+        } else if (orphanAckIds.has(m.id)) {
           m.status = "error";
           m.text = "刚才插件正好重启中断了，你可以直接重发这条消息。";
+          m.links = [];
           m.unread = false;
         }
       }
+
+      for (const item of recoveredReplies) {
+        if (!item.reply) continue;
+        const alreadyExists = draft.messages.some(
+          (m) =>
+            m.role === "assistant" &&
+            m.kind !== "ack" &&
+            (m.replyToMessageId === item.ackId || m.agentId === item.agentId),
+        );
+        if (alreadyExists) continue;
+        draft.messages.push({
+          id: createShortId("msg"),
+          createdAt: nowIso,
+          role: "assistant",
+          kind: "chat",
+          text: item.reply.text,
+          details: item.reply.details,
+          images: [],
+          links: item.reply.links,
+          quickActions: [],
+          tier: item.tier,
+          status: "done",
+          replyToMessageId: item.ackId,
+          agentId: item.agentId,
+          workspaceId: item.workspaceId,
+          unread: true,
+        });
+      }
     });
-    return orphanAckIds.size;
+    return doneAckIds.size + orphanAckIds.size;
   }
 
   private dispatchTwoBeatExecution(params: {
@@ -6501,6 +6615,13 @@ export class ProactiveEngine {
         for (const f of draft.feed) {
           if (f.agentId === agent.id && f.inProgress) {
             f.inProgress = false;
+          }
+        }
+        for (const m of draft.messages) {
+          if (this.isAckLinkedToAgent(m, agent.id, worker.id)) {
+            m.status = "done";
+            m.links = [];
+            m.unread = false;
           }
         }
       });

@@ -341,7 +341,7 @@ test("cleanTaskTitle strips redundant nested prefixes and extractSuggestedAction
     "### 已完成的 6 项界面合并与减负明细",
     "1. **单张动态卡片（11+ 个按钮 → 2～3 个）**",
     "5. **待确认审批卡（防误触单确认按钮）**",
-    "   - [BotConsoleScreen.tsx](file:///Users/shinelin/Documents/paseo/paseo-bot/client/BotConsoleScreen.tsx)",
+    "   - [BotConsoleScreen.tsx](file:///home/demo/Documents/paseo/paseo-bot/client/BotConsoleScreen.tsx)",
     "- **已归档 10 个碎片工作区**",
     "- **6 个未置顶工作区归档记录**",
   ].join("\n");
@@ -470,15 +470,15 @@ test("routeDirectWishToSession locates explicitly referenced sessions and leaves
 test("inferWorkspaceAndWatchPath matches paseo-bot, known workspaces, and MEMORY.md workspace map", () => {
   const defaultCwd = "~/Documents/KnowledgeBase";
   const known = [
-    { cwd: "/Users/demo/Documents/KnowledgeBase", label: "KnowledgeBase" },
-    { cwd: "/Users/demo/Documents/MoneyPrinter", label: "MoneyPrinter" },
-    { cwd: "/Users/demo/Documents/paseo/paseo-bot", label: "paseo-bot" },
+    { cwd: "/home/demo/Documents/KnowledgeBase", label: "KnowledgeBase" },
+    { cwd: "/home/demo/Documents/AlphaCommerce", label: "AlphaCommerce" },
+    { cwd: "/home/demo/Documents/paseo/paseo-bot", label: "paseo-bot" },
   ];
   const memoryMap = [
     "## 2. 常用工作区地图",
-    "- **个人知识库**：`/Users/demo/Documents/KnowledgeBase`",
-    "- **Amazon / 业务自动化**：`/Users/demo/Documents/MoneyPrinter`",
-    "- **Paseo 插件源码**：`/Users/demo/Documents/paseo/paseo-bot`",
+    "- **个人知识库**：`/home/demo/Documents/KnowledgeBase`",
+    "- **Amazon / 业务自动化**：`/home/demo/Documents/AlphaCommerce`",
+    "- **Paseo 插件源码**：`/home/demo/Documents/paseo/paseo-bot`",
   ].join("\n");
 
   const bySpacedName = inferWorkspaceAndWatchPath(
@@ -487,15 +487,15 @@ test("inferWorkspaceAndWatchPath matches paseo-bot, known workspaces, and MEMORY
     known,
     memoryMap,
   );
-  assert.equal(bySpacedName.cwd, "/Users/demo/Documents/paseo/paseo-bot");
+  assert.equal(bySpacedName.cwd, "/home/demo/Documents/paseo/paseo-bot");
 
   const byProjectName = inferWorkspaceAndWatchPath(
-    "检查 MoneyPrinter 今日未报单记录",
+    "检查 AlphaCommerce 今日未报单记录",
     defaultCwd,
     known,
     memoryMap,
   );
-  assert.equal(byProjectName.cwd, "/Users/demo/Documents/MoneyPrinter");
+  assert.equal(byProjectName.cwd, "/home/demo/Documents/AlphaCommerce");
 
   const byMemoryKeyword = inferWorkspaceAndWatchPath(
     "帮我核对一下今天 Amazon 订单发货和报单情况",
@@ -503,7 +503,7 @@ test("inferWorkspaceAndWatchPath matches paseo-bot, known workspaces, and MEMORY
     [],
     memoryMap,
   );
-  assert.equal(byMemoryKeyword.cwd, "/Users/demo/Documents/MoneyPrinter");
+  assert.equal(byMemoryKeyword.cwd, "/home/demo/Documents/AlphaCommerce");
 
   const byMemoryChineseLabel = inferWorkspaceAndWatchPath(
     "看一下 Paseo 插件源码 里的菜单按钮",
@@ -511,7 +511,7 @@ test("inferWorkspaceAndWatchPath matches paseo-bot, known workspaces, and MEMORY
     [],
     memoryMap,
   );
-  assert.equal(byMemoryChineseLabel.cwd, "/Users/demo/Documents/paseo/paseo-bot");
+  assert.equal(byMemoryChineseLabel.cwd, "/home/demo/Documents/paseo/paseo-bot");
 });
 
 test("applyApprovalResolutionMutation marks linked Inbox approval feed card read and resolved", async () => {
@@ -640,7 +640,7 @@ test("hasDirectSessionReferenceHint quickly detects explicit session/workspace r
   // Negative cases (normal wishes should skip agents.list + workspaces.list)
   assert.equal(hasDirectSessionReferenceHint(""), false);
   assert.equal(hasDirectSessionReferenceHint("帮我整理今天知识库 00-Inbox 里的新草稿并生成总结"), false);
-  assert.equal(hasDirectSessionReferenceHint("检查 MoneyPrinter 今日未报单记录"), false);
+  assert.equal(hasDirectSessionReferenceHint("检查 AlphaCommerce 今日未报单记录"), false);
   assert.equal(hasDirectSessionReferenceHint("检查当前所有工作区与近期后台子任务的最新进度"), false);
   assert.equal(hasDirectSessionReferenceHint("工作区「   」"), false);
 });
@@ -723,34 +723,34 @@ test("normalizeSessionTitleFast rewrites colloquial prompts into [Category] conc
   const r1 = normalizeSessionTitleFast({
     currentTitle:
       "需要一个会话整理工具，自动重命名，自动合并归档，现在的痛点是每次起个任务我都会起个会话，不知道有没有什么好的方式。",
-    cwd: "/Users/demo/Documents/General",
+    cwd: "/home/demo/Documents/General",
   });
   assert.equal(r1.category, "Paseo");
   assert.equal(r1.title, "[Paseo] 会话自动重命名与合并归档");
   assert.equal(needsSessionAutoRename(r1.title), false);
 
   const r2 = normalizeSessionTitleFast({
-    currentTitle: "4/k1fimixy登陆了bringingchichi@gmail.com，可以继续养号了。",
-    cwd: "/Users/demo/Documents/General",
+    currentTitle: "排查 cloudflare dns 子域名解析失败问题",
+    cwd: "/home/demo/Documents/General",
   });
-  assert.equal(r2.category, "养号");
-  assert.match(r2.title, /^\[养号\] k1fimixy 登录 bringingchichi 续跑养号/);
+  assert.equal(r2.category, "网络");
+  assert.match(r2.title, /^\[网络\]/);
 
   const r3 = normalizeSessionTitleFast({
-    currentTitle: "multigravity-ux的主题功能不要了吧，太杂了",
-    cwd: "/Users/demo/Documents/General",
+    currentTitle: "paseo-bot的主题功能不要了吧，太杂了",
+    cwd: "/home/demo/Documents/General",
   });
-  assert.equal(r3.title, "[插件] 精简 multigravity-ux 移除主题功能");
-  assert.equal(inferSessionCategory("筛选美亚大号发往 BuyingGroup 订单", "/tmp"), "撸货");
+  assert.equal(r3.category, "插件");
+  assert.equal(inferSessionCategory("整理 obsidian 笔记整理 知识库目录", "/tmp"), "知识库");
 
   // Vague short prompt ("怎么办") falls back to assistantReply topic
   const r4 = normalizeSessionTitleFast({
     currentTitle: "怎么办",
     firstPrompt: "怎么办",
-    assistantReply: "### 解决 BuyingGroup 登录验证码超时问题\n你可以先刷新会话缓存…",
-    cwd: "/Users/demo/Documents/General",
+    assistantReply: "### 解决 Cloudflare DNS 解析超时问题\n你可以先刷新本地缓存…",
+    cwd: "/home/demo/Documents/General",
   });
-  assert.equal(r4.title, "[撸货] 解决 BuyingGroup 登录验证码超时问题");
+  assert.equal(r4.title, "[网络] 解决 Cloudflare DNS 解析超时问题");
 
   // Company department tabs and Paseo Bot internal threads are preserved as-is
   assert.equal(needsSessionAutoRename("研发部"), false);
@@ -758,15 +758,15 @@ test("normalizeSessionTitleFast rewrites colloquial prompts into [Category] conc
 });
 
 test("scoreSessionTopicSimilarity clusters same-topic threads while keeping distinct tasks separate", () => {
-  const cwd = "/Users/demo/Documents/General";
-  const warmupMorning = {
-    title: "AdsPower 启动 bringingchichi@gmail.com 养号",
-    category: "养号",
+  const cwd = "/home/demo/Documents/General";
+  const dnsMorning = {
+    title: "Cloudflare 配置 example.com 子域名 DNS 路由",
+    category: "网络",
     cwd,
   };
-  const warmupEvening = {
-    title: "4/k1fimixy登陆了bringingchichi@gmail.com，可以继续养号了。",
-    category: "养号",
+  const dnsEvening = {
+    title: "排查 Cloudflare example.com 子域名 DNS 解析超时",
+    category: "网络",
     cwd,
   };
   const unrelatedPlugin = {
@@ -780,8 +780,8 @@ test("scoreSessionTopicSimilarity clusters same-topic threads while keeping dist
     cwd,
   };
 
-  assert.ok(scoreSessionTopicSimilarity(warmupMorning, warmupEvening) >= 38);
-  assert.ok(scoreSessionTopicSimilarity(warmupMorning, unrelatedPlugin) < 20);
+  assert.ok(scoreSessionTopicSimilarity(dnsMorning, dnsEvening) >= 38);
+  assert.ok(scoreSessionTopicSimilarity(dnsMorning, unrelatedPlugin) < 20);
   assert.ok(scoreSessionTopicSimilarity(unrelatedPlugin, anotherPlugin) < 38);
 });
 
@@ -796,7 +796,7 @@ test("renderTidyPlanMarkdown and parseApprovedItemKeysFromMarkdown respect unche
     hubs: [
       {
         itemKey: "hub_1",
-        cwd: "/Users/demo/Documents/General",
+        cwd: "/home/demo/Documents/General",
         projectLabel: "General",
         hubTitle: "📌 日常总控 · General",
         duplicateLocalCount: 6,
@@ -807,19 +807,19 @@ test("renderTidyPlanMarkdown and parseApprovedItemKeysFromMarkdown respect unche
         itemKey: "ren_1",
         agentId: "agt_1",
         shortAgentId: "agt_1",
-        cwd: "/Users/demo/Documents/General",
-        category: "养号",
-        previousTitle: "4/k1fimixy登陆了...",
-        nextTitle: "[养号] k1fimixy 登录续跑",
+        cwd: "/home/demo/Documents/General",
+        category: "网络",
+        previousTitle: "帮我看看 dns 怎么一直超时...",
+        nextTitle: "[网络] 排查 DNS 解析超时",
       },
       {
         itemKey: "ren_2",
         agentId: "agt_2",
         shortAgentId: "agt_2",
-        cwd: "/Users/demo/Documents/General",
+        cwd: "/home/demo/Documents/General",
         category: "插件",
-        previousTitle: "multigravity-ux的主题功能不要了吧",
-        nextTitle: "[插件] 精简 multigravity-ux",
+        previousTitle: "paseo-bot 的主题功能不要了吧",
+        nextTitle: "[插件] 精简 paseo-bot 主题功能",
       },
     ],
     merges: [],
@@ -1305,7 +1305,7 @@ test("unified native schedules helpers parse disk JSON, convert cadence, and upd
             provider: "antigravity",
             model: "gemini-4-neon",
             modeId: "full-access",
-            cwd: "/Users/demo/KnowledgeBase",
+            cwd: "/home/demo/KnowledgeBase",
           },
         },
         status: "active",
@@ -1331,7 +1331,7 @@ test("unified native schedules helpers parse disk JSON, convert cadence, and upd
     assert.equal(list[0].cronExpression, "30 22 * * *");
     assert.equal(list[0].timezone, "Asia/Shanghai");
     assert.equal(list[0].provider, "antigravity/gemini-4-neon");
-    assert.equal(list[0].cwd, "/Users/demo/KnowledgeBase");
+    assert.equal(list[0].cwd, "/home/demo/KnowledgeBase");
     assert.equal(list[0].lastRunStatus, "succeeded");
     assert.equal(list[0].lastRunAgentId, "agt_run_1");
     assert.equal(list[0].runCount, 1);

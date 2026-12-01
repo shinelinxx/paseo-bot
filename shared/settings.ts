@@ -34,6 +34,17 @@ export const BotSettingsSchema = z.object({
   tidyIdleArchiveHours: z.number().int().min(1).max(720).default(24),
   tidyWriteObsidianDigest: z.boolean().default(true),
   hidePinnedEmptyProjects: z.boolean().default(true),
+  channelBridgeEnabled: z.boolean().default(false),
+  channelBridgeOutboundUrl: z.string().default(""),
+  channelBridgeOutboundToken: z.string().default(""),
+  channelBridgeInboundToken: z.string().default(""),
+  channelBridgeForwardEvents: z
+    .array(z.enum(["proactive", "approval", "assistant_reply"]))
+    .default(["proactive", "approval", "assistant_reply"]),
+  channelBridgeQuietHoursEnabled: z.boolean().default(true),
+  channelBridgeQuietHoursStart: z.string().default("23:30"),
+  channelBridgeQuietHoursEnd: z.string().default("08:00"),
+  approvalPublicBaseUrl: z.string().default(""),
 });
 
 export type BotSettings = z.output<typeof BotSettingsSchema>;

@@ -222,7 +222,7 @@ function extractWorkspaceKeywordsFromLabel(label: string): string[] {
       if ((hasCjk && form.length >= 2) || (!hasCjk && form.length >= 3)) {
         results.add(lowerForm);
       }
-      // Extract concise CJK core aliases like "美亚撸货" from "美亚自动化撸货", "卡旅" from "卡旅私享管家"
+      // Extract concise CJK core aliases like "示例项目" from "示例自动化项目"
       if (hasCjk && form.includes("私享管家")) {
         const prefix = form.split("私享管家")[0]?.trim();
         if (prefix && prefix.length >= 2 && !GENERIC_WORKSPACE_KEYWORDS.has(prefix)) {
@@ -288,7 +288,7 @@ export function extractMemoryWorkspaceHints(
     });
   };
 
-  // 1. Direct map lines: `- **Label**：~/path` or `- Label: /Users/...`
+  // 1. Direct map lines: `- **Label**：~/path` or `- Label: /path/to/project`
   const lineRe =
     /^\s*[-*]\s+\*{0,2}([^：:\n`]{2,64}?)\*{0,2}\s*[：:]\s*`?((?:~\/|\/Users\/|\/home\/|\/opt\/|\/var\/|\/tmp\/|\/private\/)[^`\s（()）,，。；;]+)`?/gm;
   let match: RegExpExecArray | null;
@@ -763,9 +763,22 @@ export function applyApprovalResolutionMutation(
 
   // Sync inline approval message in single-stream messages
   for (const m of draft.messages ?? []) {
-    if (m.approvalId === found.id) {
+    if (
+      m.approvalId === found.id ||
+      (found.sourceAgentId && m.kind === "approval" && m.agentId === found.sourceAgentId && m.unread)
+    ) {
       m.unread = false;
       m.status = "done";
+    }
+  }
+
+  // Sync tracked worker state so sidebar beacon clears `needs_approval` when permission worker resumes
+  if (found.sourceAgentId) {
+    for (const w of draft.workers ?? []) {
+      if (w.agentId === found.sourceAgentId && w.status === "permission") {
+        w.status = input.decision === "approved" ? "running" : "completed";
+        w.updatedAt = resolvedAt;
+      }
     }
   }
 
@@ -798,19 +811,74 @@ export function cleanTaskTitle(raw: string): string {
     .trim();
 }
 
+const EXPLICIT_FULL_LENGTH_REQUEST_RE =
+  /(?:全文|完整版|完整报告|详细报告|展开全部|不要折叠|别折叠|完整列出|逐条列出|列出全部|full\s*report|full\s*text|unabridged)/iu;
+
+export function isExplicitFullLengthRequest(prompt: string | null | undefined): boolean {
+  return EXPLICIT_FULL_LENGTH_REQUEST_RE.test((prompt ?? "").trim());
+}
+
+const FILE_LIST_LINE_RE =
+  /^\s*(?:[-*•]|\d+\.)\s+.*(?:\.(?:ts|tsx|js|jsx|mjs|cjs|py|md|json|yaml|yml|toml|sh|css|html|go|rs)\b|\/[A-Za-z0-9._-]+\/[A-Za-z0-9._-]+|file:\/\/)/i;
+
+function truncatePreviewSingleLine(line: string, maxChars: number): string {
+  if (line.length <= maxChars) return line;
+  const candidate = line.slice(0, maxChars);
+  const minBreak = Math.max(40, Math.floor(maxChars * 0.55));
+  let bestBreak = -1;
+  for (let i = candidate.length - 1; i >= minBreak; i -= 1) {
+    if (/[。！？!?;；]/.test(candidate[i])) {
+      bestBreak = i + 1;
+      break;
+    }
+  }
+  if (bestBreak >= minBreak) {
+    return candidate.slice(0, bestBreak).trimEnd();
+  }
+  for (let i = candidate.length - 1; i >= minBreak; i -= 1) {
+    if (/[，,、\s]/.test(candidate[i])) {
+      bestBreak = i;
+      break;
+    }
+  }
+  const body = (bestBreak >= minBreak ? candidate.slice(0, bestBreak) : candidate)
+    .replace(/[\s，,、:：;；\-—]+$/u, "")
+    .trimEnd();
+  return body ? `${body}…` : candidate.trimEnd();
+}
+
 export function splitReplyIntoPreviewAndDetails(
   rawText: string,
-  maxPreviewChars = 360,
-  maxPreviewLines = 6,
+  maxPreviewChars = 220,
+  maxPreviewLines = 4,
+  opts?: { preserveFull?: boolean },
 ): { summary: string; details?: string } {
   const full = rawText.trim().slice(0, 12_000);
   if (!full) {
     return { summary: "处理完成。" };
   }
 
+  if (opts?.preserveFull) {
+    return { summary: full };
+  }
+
   const allLines = full.split("\n");
+  const hasTable = allLines.some((l) => /^\s*\|.*\|\s*$/.test(l));
+  const hasCodeFence = allLines.some((l) => l.trim().startsWith("```"));
+  let fileListCount = 0;
+  for (const l of allLines) {
+    if (FILE_LIST_LINE_RE.test(l)) fileListCount += 1;
+  }
+  const hasLongFileList = fileListCount >= 3;
   const nonEmptyCount = allLines.filter((l) => l.trim().length > 0).length;
-  if (full.length <= maxPreviewChars && nonEmptyCount <= maxPreviewLines) {
+
+  if (
+    full.length <= maxPreviewChars &&
+    nonEmptyCount <= maxPreviewLines &&
+    !hasTable &&
+    !hasCodeFence &&
+    !hasLongFileList
+  ) {
     return { summary: full };
   }
 
@@ -818,27 +886,67 @@ export function splitReplyIntoPreviewAndDetails(
   let charTotal = 0;
   let nonEmptyPicked = 0;
   let inCodeFence = false;
+  let consecutiveFileLines = 0;
 
   for (const line of allLines) {
     const trimmed = line.trim();
     if (trimmed.startsWith("```")) {
       inCodeFence = !inCodeFence;
+      if (nonEmptyPicked > 0) break;
+      continue;
     }
+    if (inCodeFence) continue;
+
+    // Defer markdown tables and long file checklists to details so first screen stays light
+    if (/^\s*\|.*\|\s*$/.test(line) && nonEmptyPicked > 0) {
+      break;
+    }
+    if (FILE_LIST_LINE_RE.test(line)) {
+      consecutiveFileLines += 1;
+      if (hasLongFileList && consecutiveFileLines >= 2 && nonEmptyPicked > 0) {
+        break;
+      }
+    } else {
+      consecutiveFileLines = 0;
+    }
+
+    if (trimmed.length === 0) {
+      if (previewLines.length > 0) previewLines.push("");
+      continue;
+    }
+    if (/^---+$/.test(trimmed)) continue;
+
+    // Handle single oversized paragraph/line gracefully within soft cap
+    const remaining = maxPreviewChars - charTotal;
+    if (line.length > remaining && nonEmptyPicked === 0) {
+      previewLines.push(truncatePreviewSingleLine(line, maxPreviewChars));
+      nonEmptyPicked += 1;
+      charTotal = maxPreviewChars;
+      break;
+    }
+    if (charTotal + line.length > maxPreviewChars && nonEmptyPicked > 0) {
+      break;
+    }
+
     previewLines.push(line);
     charTotal += line.length + 1;
-    if (trimmed.length > 0 && !/^---+$/.test(trimmed)) {
-      nonEmptyPicked += 1;
-    }
-    if (
-      !inCodeFence &&
-      (nonEmptyPicked >= maxPreviewLines || charTotal >= maxPreviewChars)
-    ) {
+    nonEmptyPicked += 1;
+    if (nonEmptyPicked >= maxPreviewLines || charTotal >= maxPreviewChars) {
       break;
     }
   }
 
   const preview = previewLines.join("\n").trim();
-  if (!preview || preview.length >= full.length - 30) {
+  if (!preview) {
+    const fallbackLine = truncatePreviewSingleLine(
+      allLines.find((l) => l.trim().length > 0 && !l.trim().startsWith("```")) ?? full,
+      maxPreviewChars,
+    );
+    return fallbackLine.length < full.length - 12
+      ? { summary: fallbackLine, details: full }
+      : { summary: full };
+  }
+  if (!hasTable && !hasCodeFence && !hasLongFileList && preview.length >= full.length - 24) {
     return { summary: full };
   }
   return {
@@ -1062,7 +1170,7 @@ export function parseCompanyCoordinatorFromRoster(
     const rolePlain = rawCells[0].replace(/[*`]/g, "").trim();
     const rowPlain = rawCells.join(" ").replace(/[*`]/g, "");
 
-    if (/(?:总控|总舵|首席管家|\bcoordinator\b|\borchestrator\b|\blead\b)/iu.test(rolePlain)) {
+    if (/(?:总控|总舵|首席管家|项目负责人|大老板|\bcoordinator\b|\borchestrator\b|\blead\b)/iu.test(rolePlain)) {
       score += 100;
     }
     if (headerLeadName && (rolePlain.includes(headerLeadName) || headerLeadName.includes(rolePlain))) {
@@ -1119,7 +1227,7 @@ export function isCompanyCoordinatorCandidate(
 
   if (
     hasCompanyMeta &&
-    /(?:总控|总舵|\bcompany\s+coordinator\b|\blead\s+orchestrator\b)/iu.test(cand.title)
+    /(?:总控|总舵|项目负责人|大老板|\bcompany\s+coordinator\b|\blead\s+orchestrator\b)/iu.test(cand.title)
   ) {
     return true;
   }

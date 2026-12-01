@@ -34,6 +34,7 @@ const styles = StyleSheet.create({
   wrapper: {
     alignItems: "center",
     justifyContent: "center",
+    flexShrink: 0,
   },
   aura: {
     position: "absolute",
@@ -253,14 +254,16 @@ export const ButlerAvatar = memo(function ButlerAvatar({
   });
 
   const baseFill = isDark ? theme.colors.surface2 : theme.colors.surface1;
-  const contourGroupOpacity = isDark ? 0.9 : 0.16;
+  const small = size <= 28;
+  const outlineExpansion = small ? 2 : 2.4;
+  const contourGroupOpacity = isDark ? 0.9 : small ? 0.32 : 0.16;
   const bodyTintGroupOpacity = isDark ? 0.78 : 0.055;
   const eyeColor = isDark ? theme.colors.surface0 : theme.colors.foreground;
-  const eyeOpacity = paused ? 0.48 : 0.9;
+  const eyeOpacity = paused ? (small ? 0.65 : 0.48) : 0.9;
 
-  const eyeW = Math.max(2.6, Math.round(size * 0.085 * 10) / 10);
-  const eyeH = Math.max(5, Math.round(size * (paused ? 0.11 : 0.19)));
-  const eyeGap = Math.max(4, Math.round(size * 0.12));
+  const eyeW = Math.max(2, Math.round(size * 0.085 * 10) / 10);
+  const eyeH = Math.max(3.8, Math.round(size * (paused ? 0.11 : 0.19) * 10) / 10);
+  const eyeGap = Math.max(3, Math.round(size * 0.12 * 10) / 10);
 
   const isNativeAnimated = Platform.OS !== "web" && thinking;
 
@@ -312,13 +315,13 @@ export const ButlerAvatar = memo(function ButlerAvatar({
         ]}
       >
         <View pointerEvents="none" style={styles.layerGroup}>
-          {renderCloudPuffs(puffs, baseFill, 2.4)}
+          {renderCloudPuffs(puffs, baseFill, outlineExpansion)}
         </View>
         <View
           pointerEvents="none"
           style={[styles.layerGroup, { opacity: contourGroupOpacity }]}
         >
-          {renderCloudPuffs(puffs, theme.colors.foreground, 2.4)}
+          {renderCloudPuffs(puffs, theme.colors.foreground, outlineExpansion)}
         </View>
 
         <View pointerEvents="none" style={styles.layerGroup}>

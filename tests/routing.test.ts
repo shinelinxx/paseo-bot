@@ -5,7 +5,7 @@ import path from "node:path";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
 import type { PaseoApi } from "@getpaseo/client";
-import type { PluginServerContext } from "@getpaseo/plugin/server";
+import type { PluginServerContext, PluginSessionOpenRequest } from "@getpaseo/plugin/server";
 import {
   BotSnapshotSchema,
   sendChatMessageRpc,
@@ -42,6 +42,65 @@ import {
 } from "../server/router.ts";
 import { BotStateStore } from "../server/storage.ts";
 import { registerBotAgentTools } from "../server/tools.ts";
+
+test("the native Bot patrol receives scoped tools with global injection disabled", async () => {
+  const dir = await fs.mkdtemp(path.join(os.tmpdir(), "paseo-bot-patrol-"));
+  const previousHome = process.env.PASEO_HOME;
+  process.env.PASEO_HOME = dir;
+  try {
+    const schedulesDir = path.join(dir, "schedules");
+    await fs.mkdir(schedulesDir);
+    const saveSchedule = (id: string, name: string) => fs.writeFile(
+      path.join(schedulesDir, `${id}.json`),
+      JSON.stringify({ id, name, target: { config: { cwd: dir } }, status: "active" }),
+    );
+    await saveSchedule("patrol", "Paseo Bot 自身健康巡检与自愈修复");
+    await saveSchedule("other", "Unrelated schedule");
+
+    const engine = {
+      attachPaseo() {},
+      getSettings: () => ({ ...DEFAULT_BOT_SETTINGS, injectToolsGlobally: false }),
+      store: new BotStateStore(dir),
+    } as unknown as ProactiveEngine;
+    type OpenHook = (arg: { request: PluginSessionOpenRequest }, ctx: { paseo: PaseoApi }) =>
+      Promise<PluginSessionOpenRequest | undefined>;
+    let openHook: OpenHook | undefined;
+    registerBotAgentTools({
+      addHook(_name: string, hook: OpenHook) {
+        openHook = hook;
+        return () => undefined;
+      },
+    } as unknown as PluginServerContext, engine);
+    assert.ok(openHook);
+    const request: PluginSessionOpenRequest = {
+      agentId: "agent", workspaceId: null, provider: "opencode", cwd: dir,
+      reason: "create", purpose: "interactive", title: null, background: true,
+      labels: { "paseo.schedule-id": "patrol", "paseo.schedule-run": "run" },
+      metadata: {}, tools: [], env: {}, mcpServers: {},
+    };
+    const context = { paseo: {} as PaseoApi };
+    const result = await openHook({ request }, context);
+    assert.deepEqual(result?.tools.map((tool) => tool.name), [
+      "paseo_bot_list_triggers", "paseo_bot_report_outcome",
+    ]);
+    // ISS-008: Other native schedules also receive minimal reporting tools (without patrol list_triggers)
+    const unrelated = await openHook({ request: {
+      ...request, labels: { ...request.labels, "paseo.schedule-id": "other" },
+    } }, context);
+    assert.deepEqual(unrelated?.tools.map((tool) => tool.name), [
+      "paseo_bot_report_outcome", "paseo_bot_request_approval", "paseo_bot_memory_read",
+    ]);
+    const listed = await result!.tools[0].execute({}, { paseo: context.paseo } as never);
+    const snapshot = JSON.parse(listed.text ?? "{}");
+    assert.equal(snapshot.globalPaused, false);
+    assert.equal(snapshot.hourlyWakes, "0/24");
+    assert.deepEqual(snapshot.schedules.map((schedule: { id: string }) => schedule.id), ["patrol"]);
+  } finally {
+    if (previousHome === undefined) delete process.env.PASEO_HOME;
+    else process.env.PASEO_HOME = previousHome;
+    await fs.rm(dir, { recursive: true, force: true });
+  }
+});
 
 test("L0 classifyMessageTier covers all 8 deterministic priority branches cleanly", () => {
   // 1. Explicit override (forceTier & providerOverride)
@@ -168,8 +227,8 @@ test("L0 classifyMessageTier covers all 8 deterministic priority branches cleanl
   assert.ok(tunnelCheck.immediateAckText);
 
   const wsAction = classifyMessageTier({
-    text: "检查 MoneyPrinter 今天的未发货订单",
-    knownWorkspaces: [{ cwd: "/Users/demo/Documents/MoneyPrinter", label: "MoneyPrinter" }],
+    text: "检查 AlphaCommerce 今天的未发货订单",
+    knownWorkspaces: [{ cwd: "/home/demo/Documents/AlphaCommerce", label: "AlphaCommerce" }],
   });
   assert.equal(wsAction.tier, "L2");
   assert.equal(wsAction.reason, "tool_or_workspace_action");
@@ -520,12 +579,12 @@ test("ISS-003 resolveDefaultPromptsDirs handles undefined import.meta.url in CJS
 
   // Simulate ESM file:// URL resolution
   const esmDirs = resolveDefaultPromptsDirs({
-    metaUrl: "file:///Users/demo/paseo-bot/server/prompts.ts",
+    metaUrl: "file:///home/demo/paseo-bot/server/prompts.ts",
     cjsDirname: undefined,
-    cwd: "/Users/demo/paseo-bot",
+    cwd: "/home/demo/paseo-bot",
   });
-  assert.equal(esmDirs[0], path.resolve("/Users/demo/paseo-bot/prompts"));
-  assert.equal(esmDirs[1], path.resolve("/Users/demo/paseo-bot/server/prompts"));
+  assert.equal(esmDirs[0], path.resolve("/home/demo/paseo-bot/prompts"));
+  assert.equal(esmDirs[1], path.resolve("/home/demo/paseo-bot/server/prompts"));
 
   // Non-existent directory still gracefully returns built-in fallback template
   const missingRes = await loadRawPromptTemplate("butler-persona", {
@@ -614,6 +673,7 @@ test("ISS-001 parseProfilePreferenceFromMemoryNote and paseo_bot_memory_write sy
       "paseo_bot_memory_read",
       "paseo_bot_memory_write",
       "paseo_bot_self_wake",
+      "paseo_bot_update_sensor",
       "paseo_bot_update_trigger",
     ]);
     assert.equal(l1ToolNames.includes("paseo_bot_delegate_task"), false);
@@ -846,16 +906,18 @@ test("ProactiveEngine single-stream sendChatMessage: L0 commands, warm L1 self-h
 
     await engine.waitForBackgroundChatTasks();
 
-    const ackAfter = store.get().messages.find((m) => m.id === handoffRes.ackMessageId)!;
-    assert.equal(ackAfter.status, "done");
-    const beat2Msg = store
-      .get()
-      .messages.find((m) => m.replyToMessageId === handoffRes.ackMessageId)!;
+    // T-030: Beat 1 ack is replaced IN PLACE by Beat 2 formal reply (zero duplicate bubbles)
+    const beat2Msg = store.get().messages.find((m) => m.id === handoffRes.ackMessageId)!;
     assert.ok(beat2Msg);
+    assert.equal(beat2Msg.status, "done");
     assert.equal(beat2Msg.kind, "chat");
     assert.equal(beat2Msg.tier, "L2");
     assert.equal(beat2Msg.modelUsed, "antigravity/gemini-4-carbon");
     assert.equal(beat2Msg.links[0]?.url, "https://one.dash.cloudflare.com/");
+    const leftoverDup = store
+      .get()
+      .messages.find((m) => m.replyToMessageId === handoffRes.ackMessageId);
+    assert.equal(leftoverDup, undefined);
 
     // 5. L1 >18s timeout -> resets l1AgentId, increments fallbackCount, seamlessly falls back to L2
     nextL1Mode = "timeout";
@@ -1396,6 +1458,12 @@ test("T-008A: stopped reload guard, reconcileOrphanThinkingAcks self-healing, L2
         createdAt: "2026-11-28T08:00:00.000Z",
         updatedAt: "2026-11-28T08:00:00.000Z",
       });
+      draft.workers.push({
+        ...draft.workers[0],
+        id: "wrk_completed_1",
+        agentId: "agt_completed_worker",
+        status: "completed",
+      });
       draft.messages = [
         // Case A: Stuck orphan ack followed later by a new user turn & reply -> MUST heal!
         {
@@ -1480,6 +1548,33 @@ test("T-008A: stopped reload guard, reconcileOrphanThinkingAcks self-healing, L2
           agentId: "agt_active_worker",
           unread: false,
         },
+        {
+          id: "ack_completed_worker",
+          createdAt: "2026-11-28T08:01:01.000Z",
+          role: "assistant",
+          kind: "ack",
+          text: "正在查询…",
+          images: [],
+          links: [],
+          quickActions: [],
+          status: "thinking",
+          agentId: "agt_completed_worker",
+          replyToMessageId: "u_completed",
+          unread: false,
+        },
+        {
+          id: "chat_other_turn",
+          createdAt: "2026-11-28T08:01:05.000Z",
+          role: "assistant",
+          kind: "chat",
+          text: "上一条查询已完成。",
+          images: [],
+          links: [],
+          quickActions: [],
+          status: "done",
+          replyToMessageId: "u_other",
+          unread: false,
+        },
       ];
     });
 
@@ -1495,7 +1590,7 @@ test("T-008A: stopped reload guard, reconcileOrphanThinkingAcks self-healing, L2
     };
 
     const healedCount = await engine2.reconcileOrphanThinkingAcks();
-    assert.equal(healedCount, 1);
+    assert.equal(healedCount, 2);
 
     const msgsAfterHeal = store2.get().messages;
     const healedOrphan = msgsAfterHeal.find((m) => m.id === "ack_orphan")!;
@@ -1510,6 +1605,7 @@ test("T-008A: stopped reload guard, reconcileOrphanThinkingAcks self-healing, L2
     const sparedWorkerAck = msgsAfterHeal.find((m) => m.id === "ack_active_worker")!;
     assert.equal(sparedWorkerAck.status, "thinking");
     assert.equal(sparedWorkerAck.text, "正在后台核查账单…");
+    assert.equal(msgsAfterHeal.find((m) => m.id === "ack_completed_worker")?.status, "done");
 
     // 2b. dispatchTwoBeatExecution exception flips ack from "thinking" -> "error" and appends readable error bubble
     const failingL2Mock = {
@@ -1623,12 +1719,14 @@ test("T-008A: stopped reload guard, reconcileOrphanThinkingAcks self-healing, L2
     assert.deepEqual(parsed.feed, []);
     assert.equal(store2.get().feed.length, 50); // Disk state.feed untouched!
 
-    assert.equal(parsed.messages.length, 40);
-    assert.equal(parsed.messages[0]?.id, "m_25");
-    assert.equal(parsed.messages[39]?.id, "m_64");
+    assert.equal(parsed.messages.length, 20);
+    assert.equal(parsed.messages[0]?.id, "m_45");
+    assert.equal(parsed.messages[19]?.id, "m_64");
+    assert.equal(parsed.hasMoreMessages, true);
+    assert.equal(parsed.totalMessageCount, 65);
 
-    // Older message outside latest 12 has details lightly trimmed in snapshot view, while disk retains full details
-    const oldAssistantInSnap = parsed.messages.find((m) => m.id === "m_27")!;
+    // Older message outside latest 10 has details lightly trimmed in snapshot view, while disk retains full details
+    const oldAssistantInSnap = parsed.messages.find((m) => m.id === "m_47")!;
     assert.ok(oldAssistantInSnap.details && oldAssistantInSnap.details.length < 2600);
     assert.match(oldAssistantInSnap.details!, /历史长明细已折叠省略/);
     assert.equal(
@@ -1691,14 +1789,14 @@ test("Warm L1 & Chief session reuse validates latest provider/model/thinking con
     provider: "antigravity",
     model: "gemini-3.8-flash",
     thinkingOptionId: "low",
-    cwd: "/Users/demo/KnowledgeBase/",
+    cwd: "/home/demo/KnowledgeBase/",
   };
   assert.equal(extractAgentModelPair(flashAgent), "antigravity/gemini-3.8-flash");
   assert.equal(
     doesAgentMatchExpectedConfig(flashAgent, {
       providerModel: "antigravity/gemini-3.8-flash",
       thinkingOptionId: "low",
-      cwd: "/Users/demo/KnowledgeBase",
+      cwd: "/home/demo/KnowledgeBase",
     }),
     true,
   );
@@ -1729,7 +1827,7 @@ test("Warm L1 & Chief session reuse validates latest provider/model/thinking con
   assert.equal(
     doesAgentMatchExpectedConfig(flashAgent, {
       providerModel: "antigravity/gemini-3.8-flash",
-      cwd: "/Users/demo/OtherWorkspace",
+      cwd: "/home/demo/OtherWorkspace",
     }),
     false,
   );
@@ -2000,7 +2098,7 @@ test("AI Company Coordinator ('总控') discovery & direct routing across chat, 
       {
         id: "hub_general",
         title: "📌 日常总控 · General",
-        cwd: "/Users/demo/Documents/General",
+        cwd: "/home/demo/Documents/General",
         updatedAtMs: 100,
       },
       { hasCompanyDir: false },
@@ -2012,9 +2110,9 @@ test("AI Company Coordinator ('总控') discovery & direct routing across chat, 
       {
         id: "qqq_lead",
         title: "产品总控",
-        cwd: "/Users/demo/Documents/qqq-bro-bot",
+        cwd: "/home/demo/Documents/chat-companion-bot",
         updatedAtMs: 200,
-        labels: { company: "QQQ兄弟会", role: "lead" },
+        labels: { company: "旧社区机器人工作室", role: "lead" },
       },
       { hasCompanyDir: false },
     ),
@@ -2022,21 +2120,21 @@ test("AI Company Coordinator ('总控') discovery & direct routing across chat, 
   );
   assert.equal(
     pickBestCompanyCoordinatorCandidate({
-      targetCwd: "/Users/demo/Documents/qqq-bro-bot",
+      targetCwd: "/home/demo/Documents/chat-companion-bot",
       candidates: [
         {
           id: "qqq_dev",
           title: "网关与前端引擎部",
-          cwd: "/Users/demo/Documents/qqq-bro-bot",
+          cwd: "/home/demo/Documents/chat-companion-bot",
           updatedAtMs: 300,
-          labels: { company: "QQQ兄弟会", dept: "core-dev" },
+          labels: { company: "旧社区机器人工作室", dept: "core-dev" },
         },
         {
           id: "qqq_lead",
           title: "产品总控",
-          cwd: "/Users/demo/Documents/qqq-bro-bot",
+          cwd: "/home/demo/Documents/chat-companion-bot",
           updatedAtMs: 200,
-          labels: { company: "QQQ兄弟会", role: "lead" },
+          labels: { company: "旧社区机器人工作室", role: "lead" },
         },
       ],
     })?.id,
@@ -2046,56 +2144,56 @@ test("AI Company Coordinator ('总控') discovery & direct routing across chat, 
   // 3. Memory hint extraction & workspace inference cover Section 3 AI companies & paseo-bot disambiguation
   const sampleMemory = [
     "## 2. 常用工作区地图",
-    "- **统一日常总控与个人知识库**：`/Users/demo/Documents/KnowledgeBase`",
-    "- **Amazon / 业务自动化**：`/Users/demo/Documents/MoneyPrinter`",
-    "- **Paseo 插件与 MCP 工具区**：`/Users/demo/Documents/paseo`",
+    "- **统一日常总控与个人知识库**：`/home/demo/Documents/KnowledgeBase`",
+    "- **Amazon / 业务自动化**：`/home/demo/Documents/AlphaCommerce`",
+    "- **Paseo 插件与 MCP 工具区**：`/home/demo/Documents/paseo`",
     "## 3. 当前长期关注事项",
-    "- [2026-11-27] - **[2026-11-27] 美亚自动化撸货 AI 公司（`MoneyPrinter`）**：已按 `agent-company` v2 规范在 `/Users/demo/Documents/MoneyPrinter` 组建 5 部门。",
-    "- [2026-11-27] - **[2026-11-28] 卡旅私享管家 AI 公司（`CardConcierge`）成立与知识星球服务迁移**：已按 `agent-company` v2 规范在 `/Users/demo/Documents/card-concierge` 组建 5 部门。",
-    "- [2026-11-27] - **[2026-11-27] QQQ兄弟会自主意识微信群机器人 AI 公司（`qqq-bro-bot`）**：已在 `/Users/demo/Documents/qqq-bro-bot` 创办。",
+    "- [2026-11-27] - **[2026-11-27] 电商自动化采购 AI 公司（`AlphaCommerce`）**：已按 `agent-company` v2 规范在 `/home/demo/Documents/AlphaCommerce` 组建 5 部门。",
+    "- [2026-11-27] - **[2026-11-28] 差旅礼遇管家 AI 公司（`TravelConcierge`）成立与知识星球服务迁移**：已按 `agent-company` v2 规范在 `/home/demo/Documents/travel-concierge` 组建 5 部门。",
+    "- [2026-11-27] - **[2026-11-27] 旧社区机器人工作室自主意识微信群机器人 AI 公司（`chat-companion-bot`）**：已在 `/home/demo/Documents/chat-companion-bot` 创办。",
   ].join("\n");
 
   const hints = extractMemoryWorkspaceHints(sampleMemory);
-  assert.ok(hints.some((h) => h.cwd === "/Users/demo/Documents/card-concierge"));
-  assert.ok(hints.some((h) => h.cwd === "/Users/demo/Documents/qqq-bro-bot"));
+  assert.ok(hints.some((h) => h.cwd === "/home/demo/Documents/travel-concierge"));
+  assert.ok(hints.some((h) => h.cwd === "/home/demo/Documents/chat-companion-bot"));
 
   assert.equal(
     inferWorkspaceAndWatchPath(
-      "把这个需求派给美亚撸货公司处理",
-      "/Users/demo/Documents/KnowledgeBase",
+      "把这个需求派给电商采购公司处理",
+      "/home/demo/Documents/KnowledgeBase",
       [],
       sampleMemory,
     ).cwd,
-    "/Users/demo/Documents/MoneyPrinter",
+    "/home/demo/Documents/AlphaCommerce",
   );
   assert.equal(
     inferWorkspaceAndWatchPath(
-      "让卡旅公司帮我盘点年底还没用完的信用卡报销",
-      "/Users/demo/Documents/KnowledgeBase",
+      "让差旅礼遇管家公司帮我盘点年底还没用完的信用卡报销",
+      "/home/demo/Documents/KnowledgeBase",
       [],
       sampleMemory,
     ).cwd,
-    "/Users/demo/Documents/card-concierge",
+    "/home/demo/Documents/travel-concierge",
   );
   assert.equal(
     inferWorkspaceAndWatchPath(
       "Paseo Bot 帮我查一下昨天的邮件",
-      "/Users/demo/Documents/KnowledgeBase",
+      "/home/demo/Documents/KnowledgeBase",
       [],
       sampleMemory,
     ).cwd,
-    "/Users/demo/Documents/KnowledgeBase",
+    "/home/demo/Documents/KnowledgeBase",
   );
-  assert.equal(shouldPreferDirectCoordinatorHandoff("帮我查一下邮箱里关于 MoneyPrinter 的邮件"), false);
-  assert.equal(shouldPreferDirectCoordinatorHandoff("派给美亚撸货公司检查一下今日订单对账"), true);
+  assert.equal(shouldPreferDirectCoordinatorHandoff("帮我查一下邮箱里关于 AlphaCommerce 的邮件"), false);
+  assert.equal(shouldPreferDirectCoordinatorHandoff("派给电商采购公司检查一下今日订单对账"), true);
 
   // 4. End-to-end ProactiveEngine verification
   const tmpRoot = await fs.mkdtemp(path.join(os.tmpdir(), "paseo-company-coord-"));
   let engine: ProactiveEngine | undefined;
   try {
     const homeDir = path.join(tmpRoot, "KnowledgeBase");
-    const mpDir = path.join(tmpRoot, "MoneyPrinter");
-    const qqqDir = path.join(tmpRoot, "qqq-bro-bot");
+    const mpDir = path.join(tmpRoot, "AlphaCommerce");
+    const qqqDir = path.join(tmpRoot, "chat-companion-bot");
     const plainDir = path.join(tmpRoot, "plain-project");
     await fs.mkdir(homeDir, { recursive: true });
     await fs.mkdir(path.join(mpDir, ".company"), { recursive: true });
@@ -2123,10 +2221,10 @@ test("AI Company Coordinator ('总控') discovery & direct routing across chat, 
       [
         "## 2. 常用工作区地图",
         `- **统一日常总控与个人知识库**：\`${homeDir}\``,
-        `- **美亚撸货自动化**：\`${mpDir}\``,
+        `- **电商采购自动化**：\`${mpDir}\``,
         `- **普通脚本仓库**：\`${plainDir}\``,
         "## 3. 当前长期关注事项",
-        `- **[2026-11-27] QQQ兄弟会自主意识微信群机器人 AI 公司（\`qqq-bro-bot\`）**：已在 \`${qqqDir}\` 创办。`,
+        `- **[2026-11-27] 旧社区机器人工作室自主意识微信群机器人 AI 公司（\`chat-companion-bot\`）**：已在 \`${qqqDir}\` 创办。`,
       ].join("\n"),
       "utf8",
     );
@@ -2183,7 +2281,7 @@ test("AI Company Coordinator ('总控') discovery & direct routing across chat, 
           model: "gemini-4-neon",
           status: "closed",
           archivedAt: null,
-          labels: { company: "moneyprinter", role: "lead" },
+          labels: { company: "alphacommerce", role: "lead" },
           sentPayloads: [],
           latestAssistantReply: "",
         },
@@ -2199,7 +2297,7 @@ test("AI Company Coordinator ('总控') discovery & direct routing across chat, 
           model: "gemini-4-neon",
           status: "idle",
           archivedAt: null,
-          labels: { company: "QQQ兄弟会", role: "lead" },
+          labels: { company: "旧社区机器人工作室", role: "lead" },
           sentPayloads: [],
           latestAssistantReply: "",
         },
@@ -2279,8 +2377,8 @@ test("AI Company Coordinator ('总控') discovery & direct routing across chat, 
       workspaces: {
         list: async () => ({
           entries: [
-            { id: "wks_mp", workspaceDirectory: mpDir, projectDisplayName: "MoneyPrinter" },
-            { id: "wks_qqq", workspaceDirectory: qqqDir, projectDisplayName: "qqq-bro-bot" },
+            { id: "wks_mp", workspaceDirectory: mpDir, projectDisplayName: "AlphaCommerce" },
+            { id: "wks_qqq", workspaceDirectory: qqqDir, projectDisplayName: "chat-companion-bot" },
             { id: "wks_plain", workspaceDirectory: plainDir, projectDisplayName: "plain-project" },
           ],
         }),
@@ -2371,20 +2469,21 @@ test("AI Company Coordinator ('总控') discovery & direct routing across chat, 
     await engine.start(fakeServer, fakeSettingsHandle as never);
     engine.attachPaseo(mockPaseo);
 
-    // Case A: Single-stream chat mentioning MoneyPrinter routes straight to resident `总控调度` (0 spawned workers!)
+    // Case A: Single-stream chat mentioning AlphaCommerce routes straight to resident `总控调度` (0 spawned workers!)
     const chatRes = await engine.sendChatMessage({
-      text: "派给美亚撸货公司：给 BG 对账加一个 $5 差额告警",
+      text: "派给电商采购公司：给 BG 对账加一个 $5 差额告警",
     });
     assert.equal(chatRes.tier, "L0");
     assert.equal(chatRes.agentId, mpLeadId);
-    assert.equal(chatRes.routedSessionTitle, "总控调度");
+    assert.equal(chatRes.routedSessionTitle, "alphacommerce项目组");
     assert.equal(chatRes.modelUsed, "antigravity/gemini-4-neon");
     assert.equal(spawnedWorkers, 0);
     assert.equal(agents.get(mpLeadId)!.sentPayloads.length, 1);
     assert.match(agents.get(mpLeadId)!.sentPayloads[0], /给 BG 对账加一个 \$5 差额告警/);
 
     const botReply = store.get().messages.find((m) => m.id === chatRes.assistantMessageId)!;
-    assert.match(botReply.text, /总控调度/);
+    assert.match(botReply.text, /alphacommerce项目组/);
+    assert.ok(!botReply.text.includes("大老板"));
     assert.ok(botReply.links.some((l) => l.url === `paseo://agent/${mpLeadId}`));
     assert.equal(
       store.get().workers.find((w) => w.agentId === mpLeadId)?.pendingCoordinatorReport,
@@ -2400,7 +2499,7 @@ test("AI Company Coordinator ('总控') discovery & direct routing across chat, 
       "已立项 T-012 并派单给情报与渠道研发部执行，待风控与账务质控部验收后汇报。";
     await turnAfterHook(
       {
-        agent: { id: mpLeadId, cwd: mpDir, title: "总控调度", background: false, labels: { company: "moneyprinter", role: "lead" } },
+        agent: { id: mpLeadId, cwd: mpDir, title: "总控调度", background: false, labels: { company: "alphacommerce", role: "lead" } },
         turnId: "t_latest",
         outcome: { kind: "completed" },
       },
@@ -2418,7 +2517,7 @@ test("AI Company Coordinator ('总控') discovery & direct routing across chat, 
       "BG 对账 **$5** 差额告警（T-012）已全部完成验收并同步生效，后续差额超阈值会直接推送到手机。";
     await turnAfterHook(
       {
-        agent: { id: mpLeadId, cwd: mpDir, title: "总控调度", background: false, labels: { company: "moneyprinter", role: "lead" } },
+        agent: { id: mpLeadId, cwd: mpDir, title: "总控调度", background: false, labels: { company: "alphacommerce", role: "lead" } },
         turnId: "t_latest",
         outcome: { kind: "completed" },
       },
@@ -2437,7 +2536,7 @@ test("AI Company Coordinator ('总控') discovery & direct routing across chat, 
     agents.get(mpLeadId)!.latestAssistantReply = "好的，我先看一下日志目录结构。";
     await turnAfterHook(
       {
-        agent: { id: mpLeadId, cwd: mpDir, title: "总控调度", background: false, labels: { company: "moneyprinter", role: "lead" } },
+        agent: { id: mpLeadId, cwd: mpDir, title: "总控调度", background: false, labels: { company: "alphacommerce", role: "lead" } },
         turnId: "t_latest",
         outcome: { kind: "completed" },
       },
@@ -2445,7 +2544,7 @@ test("AI Company Coordinator ('总控') discovery & direct routing across chat, 
     );
     assert.equal(store.get().messages.length, msgCountBeforePipeline + 1);
 
-    // Case C: `delegateTask` routes to `qqq-bro-bot` coordinator via live `labels.role="lead"` (no roster.md needed!)
+    // Case C: `delegateTask` routes to `chat-companion-bot` coordinator via live `labels.role="lead"` (no roster.md needed!)
     const delegatedQqq = await engine.delegateTask({
       title: "新增夜间免打扰开关",
       cwd: qqqDir,
@@ -2456,13 +2555,13 @@ test("AI Company Coordinator ('总控') discovery & direct routing across chat, 
     assert.equal(spawnedWorkers, 0);
     assert.equal(agents.get(qqqLeadId)!.sentPayloads.length, 1);
 
-    // Case D: Self-loop guard — when `qqqLeadId` itself (or a member of `QQQ兄弟会`) calls `delegateTask`, spawn standalone worker!
+    // Case D: Self-loop guard — when `qqqLeadId` itself (or a member of `旧社区机器人工作室`) calls `delegateTask`, spawn standalone worker!
     const helperFromLead = await engine.delegateTask({
       title: "并行跑集成测试",
       cwd: qqqDir,
       prompt: "Run pytest",
       callerAgentId: qqqLeadId,
-      callerLabels: { company: "QQQ兄弟会", role: "lead" },
+      callerLabels: { company: "旧社区机器人工作室", role: "lead" },
     });
     assert.notEqual(helperFromLead.agentId, qqqLeadId);
     assert.equal(spawnedWorkers, 1);
@@ -2601,7 +2700,10 @@ test("reconcileWorkersWithPaseo & reconcileOrphanThinkingAcks stop stuck thinkin
     });
 
     engine.attachPaseo(mockPaseo);
-    await new Promise((r) => setTimeout(r, 30));
+    for (let waitIdx = 0; waitIdx < 20; waitIdx += 1) {
+      if (store.get().messages.find((m) => m.id === "msg_ack_1")?.status === "done") break;
+      await new Promise((r) => setTimeout(r, 15));
+    }
 
     const ackAfterReconcile = store.get().messages.find((m) => m.id === "msg_ack_1")!;
     assert.equal(ackAfterReconcile.status, "done");

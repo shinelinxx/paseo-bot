@@ -8,6 +8,17 @@ export function getPaseoSchedulesDir(): string {
   return path.join(paseoHome, "schedules");
 }
 
+export async function readNativeScheduleFromDisk(id: string): Promise<NativeScheduleItem | null> {
+  if (!/^[a-zA-Z0-9-]+$/.test(id)) return null;
+  try {
+    const raw = await fs.readFile(path.join(getPaseoSchedulesDir(), `${id}.json`), "utf8");
+    const schedule = parseNativeScheduleRecord(JSON.parse(raw));
+    return schedule?.id === id ? schedule : null;
+  } catch {
+    return null;
+  }
+}
+
 export function getDefaultLocalTimezone(): string {
   try {
     const tz = Intl.DateTimeFormat().resolvedOptions().timeZone?.trim();
@@ -69,13 +80,80 @@ export function resolveScheduleCadenceArgs(input: {
   return { mode: "every", every: `${Math.max(1, Math.round(sec / 60))}m` };
 }
 
+export function isCrossWorkspaceSchedule(targetCwd: string, homeCwd: string): boolean {
+  const expand = (p: string): string => {
+    const clean = (p ?? "").trim();
+    if (!clean) return "";
+    if (clean === "~") return os.homedir();
+    if (clean.startsWith("~/") || clean.startsWith("~\\")) {
+      return path.join(os.homedir(), clean.slice(2));
+    }
+    return clean;
+  };
+  const normTarget = expand(targetCwd);
+  const normHome = expand(homeCwd);
+  if (!normTarget || !normHome) return false;
+  return path.resolve(normTarget) !== path.resolve(normHome);
+}
+
+const PASEO_BOT_BLEED_SYSTEM_PROMPT_RE =
+  /You are Paseo Bot handling a dedicated background task thread/i;
+
+/**
+ * T-039 (P0): Remove leaked Paseo Bot English systemPrompt from cross-workspace native schedule JSON
+ * while preserving original business prompt, cadence, provider, cwd, and run history intact.
+ */
+export async function sanitizeCrossWorkspaceScheduleFile(
+  scheduleIdOrPath: string,
+  homeCwd: string,
+  schedulesDir = getPaseoSchedulesDir(),
+): Promise<{ cleaned: boolean; filePath: string }> {
+  const filePath = scheduleIdOrPath.endsWith(".json")
+    ? scheduleIdOrPath
+    : path.join(schedulesDir, `${scheduleIdOrPath}.json`);
+  try {
+    const rawText = await fs.readFile(filePath, "utf8");
+    const parsed = JSON.parse(rawText) as Record<string, unknown>;
+    const target = parsed.target as Record<string, unknown> | undefined;
+    const config = target?.config as Record<string, unknown> | undefined;
+    if (!config || typeof config !== "object") {
+      return { cleaned: false, filePath };
+    }
+    const cwd = typeof config.cwd === "string" ? config.cwd : "";
+    const sysPrompt = typeof config.systemPrompt === "string" ? config.systemPrompt : "";
+    if (!cwd || !sysPrompt) {
+      return { cleaned: false, filePath };
+    }
+    if (
+      !isCrossWorkspaceSchedule(cwd, homeCwd) ||
+      !PASEO_BOT_BLEED_SYSTEM_PROMPT_RE.test(sysPrompt)
+    ) {
+      return { cleaned: false, filePath };
+    }
+
+    delete config.systemPrompt;
+    const tmpPath = `${filePath}.${process.pid}.tmp`;
+    await fs.writeFile(tmpPath, `${JSON.stringify(parsed, null, 2)}\n`, "utf8");
+    await fs.rename(tmpPath, filePath);
+    return { cleaned: true, filePath };
+  } catch {
+    return { cleaned: false, filePath };
+  }
+}
+
 export function buildNativeSchedulePromptWithGovernance(
   rawPrompt: string,
   governance?: GovernanceLevel,
   noiseRules?: readonly string[],
+  opts?: { isCrossWorkspace?: boolean },
 ): string {
   const base = rawPrompt.trim();
   if (!base) return base;
+
+  // T-039 (P0): Cross-workspace business schedules keep their own workspace instructions cleanly
+  if (opts?.isCrossWorkspace) {
+    return base;
+  }
 
   const extraBlocks: string[] = [];
   if (noiseRules && noiseRules.length > 0 && !base.includes("过滤条件")) {

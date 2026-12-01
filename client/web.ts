@@ -55,6 +55,10 @@ interface WebElement {
   accept?: string;
   multiple?: boolean;
   files?: ArrayLike<WebFile> | null;
+  value?: string;
+  rows?: number;
+  scrollHeight?: number;
+  scrollTop?: number;
   style?: Record<string, string>;
   width?: number;
   height?: number;
@@ -186,6 +190,9 @@ export interface MountImagePasteOptions {
 }
 
 const STYLE_ELEMENT_ID = "paseo-bot-hide-pinned-projects-style";
+const COMPOSER_STYLE_ELEMENT_ID = "paseo-bot-composer-focus-reset-style";
+const COMPOSER_INPUT_ATTR = "data-paseo-bot-composer-input";
+const COMPOSER_SHELL_ATTR = "data-paseo-bot-composer-shell";
 const HIDDEN_ATTR = "data-paseo-bot-hidden-project";
 const PROJECT_ROW_PREFIX = "sidebar-project-row-";
 const PROJECT_ROW_SELECTOR = `[data-testid^="${PROJECT_ROW_PREFIX}"]`;
@@ -222,6 +229,141 @@ function getWebGlobal(): WebGlobal | null {
 export function isWebImageInputSupported(): boolean {
   const g = getWebGlobal();
   return Boolean(g?.document && typeof g.FileReader === "function");
+}
+
+function resolveComposerTextarea(
+  inputCandidate: unknown,
+  shellCandidate?: unknown,
+): WebElement | null {
+  const fromInput = resolveDomElement(inputCandidate);
+  if (fromInput) {
+    if ((fromInput.tagName || "").toUpperCase() === "TEXTAREA") {
+      return fromInput;
+    }
+    const nested = fromInput.querySelector?.("textarea");
+    if (nested) return nested;
+  }
+  const fromShell = resolveDomElement(shellCandidate);
+  if (fromShell) {
+    const nested = fromShell.querySelector?.("textarea");
+    if (nested) return nested;
+  }
+  return null;
+}
+
+/**
+ * Injects a one-time reset stylesheet on Web so browser/host global `:focus` /
+ * `:focus-visible` rules never draw a rectangular focus outline inside the rounded composer pill.
+ */
+export function ensureComposerFocusResetStyle(): void {
+  const g = getWebGlobal();
+  if (!g?.document) return;
+  const doc = g.document;
+  if (doc.getElementById(COMPOSER_STYLE_ELEMENT_ID)) return;
+  const container = doc.head ?? doc.documentElement;
+  if (!container || typeof container.appendChild !== "function") return;
+  const styleEl = doc.createElement("style");
+  styleEl.id = COMPOSER_STYLE_ELEMENT_ID;
+  styleEl.textContent = [
+    `[${COMPOSER_INPUT_ATTR}="1"],`,
+    `[${COMPOSER_INPUT_ATTR}="1"]:focus,`,
+    `[${COMPOSER_INPUT_ATTR}="1"]:focus-visible,`,
+    `[${COMPOSER_INPUT_ATTR}="1"]:active,`,
+    `[${COMPOSER_SHELL_ATTR}="1"] textarea,`,
+    `[${COMPOSER_SHELL_ATTR}="1"] textarea:focus,`,
+    `[${COMPOSER_SHELL_ATTR}="1"] textarea:focus-visible,`,
+    `[${COMPOSER_SHELL_ATTR}="1"] textarea:active {`,
+    "  outline: none !important;",
+    "  outline-width: 0 !important;",
+    "  outline-style: none !important;",
+    "  box-shadow: none !important;",
+    "  border: none !important;",
+    "  background: transparent !important;",
+    "  resize: none !important;",
+    "  margin: 0 !important;",
+    "  box-sizing: border-box !important;",
+    "}",
+  ].join("\n");
+  container.appendChild(styleEl);
+}
+
+/**
+ * Marks the Web composer shell and underlying `<textarea>` with focus-reset attributes.
+ * Safe no-op on native platforms.
+ */
+export function prepareWebComposerInput(
+  inputCandidate: unknown,
+  shellCandidate?: unknown,
+): void {
+  if (Platform.OS !== "web") return;
+  ensureComposerFocusResetStyle();
+  const shellEl = resolveDomElement(shellCandidate);
+  if (shellEl && shellEl.getAttribute(COMPOSER_SHELL_ATTR) !== "1") {
+    shellEl.setAttribute(COMPOSER_SHELL_ATTR, "1");
+  }
+  const textarea = resolveComposerTextarea(inputCandidate, shellCandidate);
+  if (!textarea) return;
+  if (textarea.getAttribute(COMPOSER_INPUT_ATTR) !== "1") {
+    textarea.setAttribute(COMPOSER_INPUT_ATTR, "1");
+  }
+  if (textarea.getAttribute("rows") !== "1") {
+    textarea.setAttribute("rows", "1");
+  }
+  if (textarea.style) {
+    textarea.style.outline = "none";
+    textarea.style.boxShadow = "none";
+    textarea.style.border = "none";
+    textarea.style.background = "transparent";
+    textarea.style.resize = "none";
+  }
+}
+
+/**
+ * Measures true intrinsic `<textarea>` height on Web without positive-feedback loops
+ * by collapsing `style.height` to `"0px"` before reading `scrollHeight` and clamping
+ * to `[minHeight, maxHeight]`.
+ */
+export function syncWebTextareaHeight(
+  inputCandidate: unknown,
+  minHeight: number,
+  maxHeight: number,
+  shellCandidate?: unknown,
+  textHint?: string,
+): number {
+  if (Platform.OS !== "web") return minHeight;
+  prepareWebComposerInput(inputCandidate, shellCandidate);
+  const textarea = resolveComposerTextarea(inputCandidate, shellCandidate);
+  if (!textarea) return minHeight;
+
+  const currentText = typeof textHint === "string" ? textHint : (textarea.value ?? "");
+  if (currentText.length === 0) {
+    if (textarea.style) {
+      textarea.style.height = `${minHeight}px`;
+      textarea.style.overflowY = "hidden";
+    }
+    return minHeight;
+  }
+
+  const prevScrollTop = textarea.scrollTop;
+  if (textarea.style) {
+    textarea.style.overflowY = "hidden";
+    textarea.style.height = "0px";
+  }
+  const rawScrollH =
+    typeof textarea.scrollHeight === "number" && textarea.scrollHeight > 0
+      ? textarea.scrollHeight
+      : minHeight;
+  const nextHeight = Math.max(minHeight, Math.min(maxHeight, Math.ceil(rawScrollH)));
+  const shouldScroll = rawScrollH > maxHeight + 1;
+
+  if (textarea.style) {
+    textarea.style.height = `${nextHeight}px`;
+    textarea.style.overflowY = shouldScroll ? "auto" : "hidden";
+  }
+  if (shouldScroll && typeof prevScrollTop === "number" && prevScrollTop > 0) {
+    textarea.scrollTop = prevScrollTop;
+  }
+  return nextHeight;
 }
 
 function createImageId(): string {

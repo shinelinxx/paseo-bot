@@ -285,6 +285,7 @@ export const ChatMessageSchema = z.object({
   triggerName: z.string().optional(),
   agentId: z.string().optional(),
   workspaceId: z.string().optional(),
+  originChannel: z.string().optional(),
   unread: z.boolean().default(false),
 });
 export type ChatMessage = z.output<typeof ChatMessageSchema>;
@@ -308,9 +309,63 @@ export const TierModelsSchema = z.object({
 });
 export type TierModels = z.output<typeof TierModelsSchema>;
 
+export const EventSensorKindSchema = z.enum([
+  "gmail",
+  "qq_email",
+]);
+export type EventSensorKind = z.output<typeof EventSensorKindSchema>;
+
+export const EventSensorAvailabilitySchema = z.enum([
+  "ready",
+  "unconfigured",
+  "error",
+]);
+export type EventSensorAvailability = z.output<typeof EventSensorAvailabilitySchema>;
+
+export const EventSensorStateSchema = z.object({
+  id: z.string(),
+  kind: EventSensorKindSchema,
+  name: z.string(),
+  enabled: z.boolean().default(false),
+  pollIntervalSec: z.number().int().min(60).max(86_400).default(300),
+  availability: EventSensorAvailabilitySchema.default("unconfigured"),
+  availabilityNote: z.string().optional(),
+  watermark: z.string().optional(),
+  seenIds: z.array(z.string()).default([]),
+  muteRules: z.array(z.string()).default([]),
+  lastCheckedAt: z.string().optional(),
+  lastEventAt: z.string().optional(),
+  lastError: z.string().optional(),
+  checkedCount: z.number().int().nonnegative().default(0),
+  filteredCount: z.number().int().nonnegative().default(0),
+  notifiedCount: z.number().int().nonnegative().default(0),
+});
+export type EventSensorState = z.output<typeof EventSensorStateSchema>;
+
+export const BeaconStatusSchema = z.enum([
+  "needs_approval",
+  "error",
+  "unread",
+  "running",
+  "idle",
+]);
+export type BeaconStatus = z.output<typeof BeaconStatusSchema>;
+
+export const BeaconStateSchema = z.object({
+  status: BeaconStatusSchema.default("idle"),
+  summary: z.string().default(""),
+  pendingApprovalCount: z.number().int().nonnegative().default(0),
+  errorCount: z.number().int().nonnegative().default(0),
+  unreadCount: z.number().int().nonnegative().default(0),
+  runningCount: z.number().int().nonnegative().default(0),
+  updatedAt: z.string().optional(),
+});
+export type BeaconState = z.output<typeof BeaconStateSchema>;
+
 export const BotSnapshotSchema = z.object({
   chiefAgentId: z.string().nullable(),
   chiefWorkspaceId: z.string().nullable(),
+  generalAgentId: z.string().nullable().optional(),
   webhookBaseUrl: z.string().nullable(),
   hourlyWakesUsed: z.number().int().nonnegative(),
   hourlyWakeLimit: z.number().int().positive(),
@@ -320,6 +375,7 @@ export const BotSnapshotSchema = z.object({
   runningWorkerCount: z.number().int().nonnegative(),
   totalSilentChecks: z.number().int().nonnegative().default(0),
   triggers: z.array(TriggerSpecSchema),
+  sensors: z.array(EventSensorStateSchema).default([]),
   nativeSchedules: z.array(NativeScheduleSchema).default([]),
   feed: z.array(FeedItemSchema),
   approvals: z.array(ApprovalItemSchema),
@@ -331,6 +387,8 @@ export const BotSnapshotSchema = z.object({
   butlerName: z.string().default("Paseo Bot"),
   userName: z.string().default(""),
   messages: z.array(ChatMessageSchema).default([]),
+  hasMoreMessages: z.boolean().optional(),
+  totalMessageCount: z.number().int().nonnegative().optional(),
   routingTelemetry: RoutingTelemetrySchema.default({
     l0Hits: 0,
     l1Hits: 0,
@@ -339,17 +397,30 @@ export const BotSnapshotSchema = z.object({
     fallbackCount: 0,
   }),
   tierModels: TierModelsSchema.optional(),
+  beacon: BeaconStateSchema.optional(),
 });
 export type ResolvedBotSnapshot = z.output<typeof BotSnapshotSchema>;
 export type BotSnapshot = Omit<
   ResolvedBotSnapshot,
-  "butlerName" | "userName" | "messages" | "routingTelemetry" | "tierModels"
+  | "butlerName"
+  | "userName"
+  | "messages"
+  | "hasMoreMessages"
+  | "totalMessageCount"
+  | "routingTelemetry"
+  | "tierModels"
+  | "sensors"
+  | "beacon"
 > & {
   butlerName?: string;
   userName?: string;
   messages?: ChatMessage[];
+  hasMoreMessages?: boolean;
+  totalMessageCount?: number;
   routingTelemetry?: RoutingTelemetry;
   tierModels?: TierModels;
+  sensors?: EventSensorState[];
+  beacon?: BeaconState;
 };
 
 // Timeline card schemas
@@ -401,6 +472,7 @@ export const BotSummarySchema = z.object({
   unreadCount: z.number().int().nonnegative(),
   pendingApprovalCount: z.number().int().nonnegative(),
   runningWorkerCount: z.number().int().nonnegative(),
+  beacon: BeaconStateSchema.optional(),
 });
 export type BotSummary = z.output<typeof BotSummarySchema>;
 
@@ -775,6 +847,26 @@ export const markMessagesReadRpc = defineRpc({
   }),
 });
 
+export const ListChatMessagesInputSchema = z.object({
+  beforeId: z.string().optional(),
+  limit: z.number().int().min(1).max(50).default(20),
+});
+export type ListChatMessagesInput = z.output<typeof ListChatMessagesInputSchema>;
+
+export const ListChatMessagesOutputSchema = z.object({
+  messages: z.array(ChatMessageSchema),
+  hasMore: z.boolean(),
+  totalCount: z.number().int().nonnegative(),
+  oldestId: z.string().optional(),
+});
+export type ListChatMessagesOutput = z.output<typeof ListChatMessagesOutputSchema>;
+
+export const listChatMessagesRpc = defineRpc({
+  name: "bot.chat.list_messages",
+  input: ListChatMessagesInputSchema,
+  output: ListChatMessagesOutputSchema,
+});
+
 export const updateButlerProfileRpc = defineRpc({
   name: "bot.profile.update",
   input: z.object({
@@ -785,5 +877,172 @@ export const updateButlerProfileRpc = defineRpc({
     ok: z.boolean(),
     butlerName: z.string(),
     userName: z.string(),
+  }),
+});
+
+export const UpdateEventSensorInputSchema = z.object({
+  id: z.string().min(1),
+  enabled: z.boolean().optional(),
+  pollIntervalSec: z.number().int().min(60).max(86_400).optional(),
+  muteRules: z.array(z.string()).optional(),
+  addMuteRule: z.string().optional(),
+  removeMuteRule: z.string().optional(),
+});
+export type UpdateEventSensorInput = z.output<typeof UpdateEventSensorInputSchema>;
+
+export const updateEventSensorRpc = defineRpc({
+  name: "bot.sensor.update",
+  input: UpdateEventSensorInputSchema,
+  output: EventSensorStateSchema,
+});
+
+export const probeEventSensorsRpc = defineRpc({
+  name: "bot.sensor.probe",
+  input: z.object({
+    id: z.string().optional(),
+  }),
+  output: z.object({
+    sensors: z.array(EventSensorStateSchema),
+  }),
+});
+
+export const ChannelBridgeEventTypeSchema = z.enum([
+  "proactive",
+  "approval",
+  "assistant_reply",
+]);
+export type ChannelBridgeEventType = z.output<typeof ChannelBridgeEventTypeSchema>;
+
+export const MAX_CHANNEL_BRIDGE_IMAGES = 4;
+export const MAX_CHANNEL_BRIDGE_IMAGE_BYTES = 8 * 1024 * 1024;
+export const ALLOWED_CHANNEL_BRIDGE_IMAGE_MIMES = [
+  "image/jpeg",
+  "image/png",
+  "image/webp",
+  "image/gif",
+] as const;
+
+export const InboundChannelImageSchema = z.object({
+  mimeType: z.enum(ALLOWED_CHANNEL_BRIDGE_IMAGE_MIMES),
+  data: z.string().min(1),
+  name: z.string().max(120).optional(),
+});
+export type InboundChannelImage = z.output<typeof InboundChannelImageSchema>;
+
+export const InboundChannelMessageInputSchema = z
+  .object({
+    channel: z.string().min(1).max(64),
+    senderId: z.string().min(1).max(128).optional(),
+    senderName: z.string().max(64).optional(),
+    externalMessageId: z.string().max(160).optional(),
+    replyToExternalId: z.string().max(160).optional(),
+    text: z.string().default(""),
+    images: z.array(InboundChannelImageSchema).max(MAX_CHANNEL_BRIDGE_IMAGES).optional(),
+  })
+  .refine(
+    (val) =>
+      val.text.trim().length > 0 || (val.images !== undefined && val.images.length > 0),
+    { message: "Inbound text or at least one image is required" },
+  );
+export type InboundChannelMessageInput = z.output<typeof InboundChannelMessageInputSchema>;
+
+export const InboundChannelMessageOutputSchema = z.object({
+  ok: z.boolean(),
+  accepted: z.boolean(),
+  deduplicated: z.boolean().optional(),
+  messageId: z.string().optional(),
+  action: z.enum(["chat", "approval", "progress", "full_text", "ignored"]).optional(),
+});
+export type InboundChannelMessageOutput = z.output<typeof InboundChannelMessageOutputSchema>;
+
+export const inboundChannelMessageRpc = defineRpc({
+  name: "bot.bridge.inbound",
+  input: InboundChannelMessageInputSchema,
+  output: InboundChannelMessageOutputSchema,
+});
+
+export const testChannelBridgeRpc = defineRpc({
+  name: "bot.bridge.test",
+  input: z.object({}),
+  output: z.object({
+    ok: z.boolean(),
+    statusCode: z.number().int().optional(),
+    latencyMs: z.number().int().nonnegative().optional(),
+    error: z.string().optional(),
+  }),
+});
+
+// Memory & Contextual Intent v2 (M9 · Local Hierarchical Memory Graph)
+export const MemoryFactCategorySchema = z.enum([
+  "preference",
+  "asset",
+  "project",
+  "commitment",
+  "person",
+  "knowledge",
+]);
+export type MemoryFactCategory = z.output<typeof MemoryFactCategorySchema>;
+
+export const MemoryFactSchema = z.object({
+  id: z.string(),
+  fact: z.string(),
+  category: MemoryFactCategorySchema,
+  entities: z.array(z.string()).default([]),
+  projectKey: z.string().optional(),
+  confidence: z.number().min(0).max(1).default(0.85),
+  sourceMessageId: z.string().optional(),
+  createdAt: z.string(),
+  updatedAt: z.string(),
+  invalidatedAt: z.string().optional(),
+  supersededBy: z.string().optional(),
+});
+export type MemoryFact = z.output<typeof MemoryFactSchema>;
+
+export const MemoryEdgeSchema = z.object({
+  id: z.string(),
+  fromEntity: z.string(),
+  relation: z.string(),
+  toEntity: z.string(),
+  projectKey: z.string().optional(),
+  updatedAt: z.string(),
+});
+export type MemoryEdge = z.output<typeof MemoryEdgeSchema>;
+
+export const ActiveThreadContextSchema = z.object({
+  topicSummary: z.string().default(""),
+  activeEntities: z.array(z.string()).default([]),
+  activeProjectKey: z.string().optional(),
+  lastUserIntent: z.string().default(""),
+  lastMessageId: z.string().optional(),
+  updatedAt: z.string(),
+});
+export type ActiveThreadContext = z.output<typeof ActiveThreadContextSchema>;
+
+export const ListMemoryFactsInputSchema = z.object({
+  query: z.string().optional(),
+  limit: z.number().int().min(1).max(200).optional(),
+});
+export type ListMemoryFactsInput = z.output<typeof ListMemoryFactsInputSchema>;
+
+export const ListMemoryFactsOutputSchema = z.object({
+  facts: z.array(MemoryFactSchema),
+  edges: z.array(MemoryEdgeSchema),
+  activeContext: ActiveThreadContextSchema.optional(),
+});
+export type ListMemoryFactsOutput = z.output<typeof ListMemoryFactsOutputSchema>;
+
+export const listMemoryFactsRpc = defineRpc({
+  name: "bot.memory.list_facts",
+  input: ListMemoryFactsInputSchema,
+  output: ListMemoryFactsOutputSchema,
+});
+
+export const deleteMemoryFactRpc = defineRpc({
+  name: "bot.memory.delete_fact",
+  input: z.object({
+    id: z.string().min(1),
+  }),
+  output: z.object({
+    ok: z.boolean(),
   }),
 });

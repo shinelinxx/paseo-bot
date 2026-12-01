@@ -1,7 +1,9 @@
 import { useRpc, type PluginScreenProps } from "@getpaseo/plugin/client";
 import { Icon, ScrollView } from "@getpaseo/plugin/client/ui";
-import { memo, useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import {
+  ActivityIndicator,
+  Platform,
   Pressable,
   StyleSheet,
   Text,
@@ -11,6 +13,7 @@ import {
   type ScrollView as NativeScrollView,
 } from "react-native";
 import {
+  listChatMessagesRpc,
   markMessagesReadRpc,
   type ApprovalItem,
   type ChatMessage,
@@ -25,15 +28,31 @@ import {
 } from "./helpers";
 import { InlineApprovalCard } from "./InlineApprovalCard";
 import {
+  isOptimisticChatMessage,
   optimisticMarkMessagesRead,
+  prependChatHistoryPage,
   useBotSelector,
+  useChatHistoryBeforeId,
   useIsChatSending,
 } from "./store";
 
 type PluginTheme = PluginScreenProps["theme"];
 
-const INITIAL_VISIBLE_MESSAGES = 14;
-const LOAD_MORE_STEP = 20;
+const HISTORY_PAGE_SIZE = 20;
+const HISTORY_TRIGGER_OFFSET = 120;
+const HISTORY_SCROLL_DEBOUNCE_MS = 450;
+const NATIVE_HISTORY_ANCHOR = { minIndexForVisible: 1 };
+const STREAM_ENTRY_ID_PREFIX = "paseo-chat-entry-";
+
+interface WebStreamEntry {
+  isConnected: boolean;
+  getBoundingClientRect(): { top: number; bottom: number };
+}
+
+interface WebStreamScroller extends WebStreamEntry {
+  scrollTop: number;
+  querySelectorAll(selector: string): ArrayLike<WebStreamEntry>;
+}
 
 interface StreamDisplayEntry {
   key: string;
@@ -42,6 +61,7 @@ interface StreamDisplayEntry {
   dividerLabel: string | null;
   isLastInGroup: boolean;
   isPendingAck: boolean;
+  channelLabel?: string;
   topSpacing: number;
 }
 
@@ -87,6 +107,11 @@ const styles = StyleSheet.create({
   dividerText: {
     fontSize: 11,
     fontWeight: "500",
+  },
+  channelLabel: {
+    fontSize: 11,
+    marginBottom: 4,
+    marginHorizontal: 5,
   },
   thinkingBubbleWrap: {
     alignSelf: "flex-start",
@@ -173,6 +198,44 @@ function isGroupableBubble(msg: ChatMessage): boolean {
   return msg.role === "user" || msg.role === "assistant";
 }
 
+function isTurnReply(message: ChatMessage | undefined): message is ChatMessage {
+  return message?.role === "assistant" &&
+    (message.status === "done" || message.status === "error") &&
+    (message.kind === "chat" || message.kind === "approval" || message.kind === "memory_update" ||
+      (message.kind === "status_note" && Boolean(message.replyToMessageId)));
+}
+
+// Older messages lack turn IDs. Only use adjacency for an ack already marked
+// done, and reject an adjacent reply with a conflicting explicit association.
+function isAdjacentTurnReply(
+  ack: ChatMessage,
+  reply: ChatMessage | undefined,
+  userId?: string,
+): boolean {
+  if (ack.status !== "done" || !isTurnReply(reply)) return false;
+  if (ack.originChannel && reply.originChannel && ack.originChannel !== reply.originChannel) {
+    return false;
+  }
+  const turnId = ack.replyToMessageId ?? userId;
+  return !reply.replyToMessageId || reply.replyToMessageId === ack.id ||
+    !turnId || reply.replyToMessageId === turnId;
+}
+
+const ACK_PROGRESS_RE =
+  /(?:已(?:经)?(?:核实|确认|定位|找到|发现|完成|搞定|查明|查到|验证|修复|解决|读完|收集|拿到)|(?:进度|当前)[：:]|\d{1,3}\s*[%％]|\b(?:verified|confirmed|identified|found|completed|fixed|resolved)\b)/iu;
+const ACK_ERROR_RE =
+  /(?:连接失败|执行失败|调用失败|(?:请求|查询|任务)(?:已)?超时|(?:任务|流程)(?:已)?中断|遇到.{0,12}(?:错误|异常)|权限不足|\b(?:timed out|permission denied|failed to|encountered an error)\b)/iu;
+
+function hasIndependentAckUpdate(message: ChatMessage): boolean {
+  return message.status === "error" || Boolean(message.approvalId) ||
+    message.images.length > 0 || message.quickActions.length > 0 ||
+    ACK_PROGRESS_RE.test(message.text) || ACK_ERROR_RE.test(message.text);
+}
+
+function externalChannel(origin?: string): string {
+  return origin?.match(/^external:\s*(.+)$/i)?.[1].trim().toLowerCase() ?? "";
+}
+
 export interface ChatStreamProps {
   theme: PluginTheme;
   compact: boolean;
@@ -191,6 +254,8 @@ export const ChatStream = memo(function ChatStream({
   onOpenAgent,
 }: ChatStreamProps) {
   const markMessagesRead = useRpc(markMessagesReadRpc);
+  const listChatMessages = useRpc(listChatMessagesRpc);
+  const beforeId = useChatHistoryBeforeId();
   const isChatSending = useIsChatSending();
   const isDark = useMemo(
     () => isDarkSurfaceColor(theme.colors.surface0),
@@ -207,8 +272,13 @@ export const ChatStream = memo(function ChatStream({
   const scrollRef = useRef<NativeScrollView>(null);
   const nearBottomRef = useRef(true);
   const initialScrolledRef = useRef(false);
-  const loadingEarlierRef = useRef(false);
+  const historyRequestRef = useRef<symbol | null>(null);
+  const lastHistoryAttemptRef = useRef(0);
+  const pendingPrependRef = useRef(false);
+  const webAnchorRef = useRef<{ node: WebStreamScroller; row: WebStreamEntry; offset: number } | null>(null);
   const prevTailKeyRef = useRef<string>("");
+  const optimisticSendsRef = useRef(new Set<string>());
+  const localScrollPendingRef = useRef(false);
   const lastMarkedReadSigRef = useRef<string>("");
   const scrollMetricsRef = useRef({
     contentHeight: 0,
@@ -216,43 +286,60 @@ export const ChatStream = memo(function ChatStream({
     offsetY: 0,
   });
 
-  const [visibleCount, setVisibleCount] = useState(INITIAL_VISIBLE_MESSAGES);
+  const [historyStatus, setHistoryStatus] = useState<"idle" | "loading" | "error">("idle");
   const [showScrollDown, setShowScrollDown] = useState(false);
+  useEffect(() => () => {
+    historyRequestRef.current = null;
+  }, []);
 
   const effectiveMessages = useMemo(() => {
     if (slice.messages.length > 0) return slice.messages;
     return buildFallbackWelcomeMessages(slice.userName, t);
   }, [slice.messages, slice.userName, t]);
 
-  const { windowedMessages, hiddenCount, allApprovalRefs, allAnsweredAckReplyIds } =
-    useMemo(() => {
-      const approvalRefs = new Set<string>();
-      const answeredAckIds = new Set<string>();
-      for (let i = 0; i < effectiveMessages.length; i += 1) {
-        const m = effectiveMessages[i];
-        if (m.approvalId) approvalRefs.add(m.approvalId);
-        if (m.kind !== "ack" && m.replyToMessageId) {
-          answeredAckIds.add(m.replyToMessageId);
-        }
+  const { streamMessages, allApprovalRefs, pendingAckIds, channelLabels } = useMemo(() => {
+    const approvalRefs = new Set<string>();
+    const answeredAt = new Map<string, number>();
+    effectiveMessages.forEach((m, index) => {
+      if (m.approvalId) approvalRefs.add(m.approvalId);
+      if (isTurnReply(m) && m.replyToMessageId) {
+        answeredAt.set(m.replyToMessageId, index);
       }
-      const total = effectiveMessages.length;
-      const start = Math.max(0, total - visibleCount);
-      return {
-        windowedMessages: start > 0 ? effectiveMessages.slice(start) : effectiveMessages,
-        hiddenCount: start,
-        allApprovalRefs: approvalRefs,
-        allAnsweredAckReplyIds: answeredAckIds,
-      };
-    }, [effectiveMessages, visibleCount]);
+    });
+    const pending = new Set<string>();
+    const visible = effectiveMessages.filter((m, index) => {
+      if (m.kind !== "ack") return true;
+      const prev = effectiveMessages[index - 1];
+      const userId = m.replyToMessageId ?? (prev?.role === "user" ? prev.id : undefined);
+      const replyAt = Math.max(answeredAt.get(m.id) ?? -1, userId ? answeredAt.get(userId) ?? -1 : -1);
+      const answered = replyAt > index || (m.status === "done" && replyAt >= 0) ||
+        isAdjacentTurnReply(m, effectiveMessages[index + 1], userId) ||
+        isAdjacentTurnReply(m, prev, userId);
+      if (m.status === "thinking" && !answered) pending.add(m.id);
+      return !answered || hasIndependentAckUpdate(m);
+    });
+    const labels = new Map<string, string>();
+    let previousChannel = "";
+    for (const m of visible) {
+      const channel = externalChannel(m.originChannel);
+      if (channel && channel !== previousChannel) {
+        labels.set(m.id, channel.replace(/[-_]+/g, " ").replace(/\b[a-z]/g, (letter) => letter.toUpperCase()));
+      }
+      if (channel || m.role === "user" || m.originChannel === "paseo") {
+        previousChannel = channel;
+      }
+    }
+    return { streamMessages: visible, allApprovalRefs: approvalRefs, pendingAckIds: pending, channelLabels: labels };
+  }, [effectiveMessages]);
 
   const entries = useMemo<StreamDisplayEntry[]>(() => {
     const nowMs = Date.now();
     const result: StreamDisplayEntry[] = [];
 
-    for (let i = 0; i < windowedMessages.length; i += 1) {
-      const curr = windowedMessages[i];
-      const prev = i > 0 ? windowedMessages[i - 1] : undefined;
-      const next = i + 1 < windowedMessages.length ? windowedMessages[i + 1] : undefined;
+    for (let i = 0; i < streamMessages.length; i += 1) {
+      const curr = streamMessages[i];
+      const prev = i > 0 ? streamMessages[i - 1] : undefined;
+      const next = i + 1 < streamMessages.length ? streamMessages[i + 1] : undefined;
 
       const showDivider = shouldInsertTimeDivider(prev?.createdAt, curr.createdAt);
       const dividerLabel = showDivider
@@ -264,6 +351,7 @@ export const ChatStream = memo(function ChatStream({
         : false;
       const sameNextGroup = Boolean(
         next &&
+          !channelLabels.has(next.id) &&
           !nextStartsDivider &&
           isGroupableBubble(curr) &&
           isGroupableBubble(next) &&
@@ -271,29 +359,20 @@ export const ChatStream = memo(function ChatStream({
       );
       const samePrevGroup = Boolean(
         prev &&
+          !channelLabels.has(curr.id) &&
           !showDivider &&
           isGroupableBubble(prev) &&
           isGroupableBubble(curr) &&
           prev.role === curr.role,
       );
 
-      let isPendingAck = false;
-      if (curr.kind === "ack" && curr.status === "thinking") {
-        const hasLaterAssistantReply = windowedMessages
-          .slice(i + 1)
-          .some((later) => later.role === "assistant" && later.kind !== "ack");
-        const matchedReplyId = Boolean(
-          curr.replyToMessageId && allAnsweredAckReplyIds.has(curr.replyToMessageId),
-        );
-        isPendingAck = !hasLaterAssistantReply && !matchedReplyId;
-      }
-
       result.push({
         key: curr.id,
         message: curr,
         dividerLabel,
         isLastInGroup: !sameNextGroup,
-        isPendingAck,
+        isPendingAck: pendingAckIds.has(curr.id),
+        channelLabel: channelLabels.get(curr.id),
         topSpacing: i === 0 ? 2 : showDivider ? 4 : samePrevGroup ? 6 : 14,
       });
     }
@@ -313,17 +392,13 @@ export const ChatStream = memo(function ChatStream({
     }
 
     return result;
-  }, [allAnsweredAckReplyIds, allApprovalRefs, slice.approvals, timeLabels, windowedMessages]);
+  }, [allApprovalRefs, channelLabels, pendingAckIds, slice.approvals, timeLabels, streamMessages]);
 
   const showBottomThinkingBubble = useMemo(() => {
     if (!isChatSending) return false;
-    const last = effectiveMessages[effectiveMessages.length - 1];
-    if (!last) return true;
-    if (last.role === "assistant" && last.status === "thinking") {
-      return false;
-    }
-    return true;
-  }, [effectiveMessages, isChatSending]);
+    return effectiveMessages.some((m) => isOptimisticChatMessage(m) && m.status === "sending") ||
+      pendingAckIds.size === 0;
+  }, [effectiveMessages, isChatSending, pendingAckIds]);
 
   const scrollToBottom = useCallback((animated: boolean) => {
     nearBottomRef.current = true;
@@ -331,15 +406,50 @@ export const ChatStream = memo(function ChatStream({
     scrollRef.current?.scrollToEnd({ animated });
   }, []);
 
-  const handleLoadEarlier = useCallback(() => {
-    loadingEarlierRef.current = true;
-    setVisibleCount((prev) => prev + LOAD_MORE_STEP);
-  }, []);
+  const handleLoadEarlier = useCallback(async () => {
+    if (!beforeId || historyRequestRef.current) return;
+    const request = Symbol();
+    historyRequestRef.current = request;
+    lastHistoryAttemptRef.current = Date.now();
+    setHistoryStatus("loading");
+    try {
+      const page = await listChatMessages({ beforeId, limit: HISTORY_PAGE_SIZE });
+      if (historyRequestRef.current !== request) return;
+      if (Platform.OS === "web") {
+        const node = scrollRef.current?.getScrollableNode() as WebStreamScroller | null | undefined;
+        if (node?.querySelectorAll) {
+          const top = node.getBoundingClientRect().top;
+          const row = Array.from(node.querySelectorAll(`[id^="${STREAM_ENTRY_ID_PREFIX}"]`))
+            .find((entry) => entry.getBoundingClientRect().bottom > top);
+          if (row) webAnchorRef.current = { node, row, offset: row.getBoundingClientRect().top - top };
+        }
+      }
+      pendingPrependRef.current = true;
+      prependChatHistoryPage(beforeId, page);
+      setHistoryStatus("idle");
+    } catch {
+      if (historyRequestRef.current === request) setHistoryStatus("error");
+    } finally {
+      if (historyRequestRef.current === request) historyRequestRef.current = null;
+    }
+  }, [beforeId, listChatMessages]);
+
+  useLayoutEffect(() => {
+    if (!pendingPrependRef.current) return;
+    pendingPrependRef.current = false;
+    const anchor = webAnchorRef.current;
+    webAnchorRef.current = null;
+    if (!anchor?.row.isConnected) return;
+    const offset = anchor.row.getBoundingClientRect().top - anchor.node.getBoundingClientRect().top;
+    const delta = offset - anchor.offset;
+    if (Math.abs(delta) > 1) {
+      scrollRef.current?.scrollTo({ y: anchor.node.scrollTop + delta, animated: false });
+    }
+  }, [entries, beforeId, historyStatus]);
 
   const maybeMarkRead = useCallback(() => {
     if (!nearBottomRef.current) return;
-    const hasUnreadMsg = slice.messages.some((m) => m.unread && m.role !== "user");
-    if (!hasUnreadMsg && slice.unreadCount === 0) return;
+    if (slice.unreadCount === 0) return;
     const lastId = slice.messages[slice.messages.length - 1]?.id ?? "none";
     const sig = `${lastId}:${slice.unreadCount}`;
     if (lastMarkedReadSigRef.current === sig) return;
@@ -365,20 +475,27 @@ export const ChatStream = memo(function ChatStream({
   // Auto-scroll when tail changes while near bottom or when user sends a message
   useEffect(() => {
     const lastEntry = entries[entries.length - 1];
-    const tailKey = `${lastEntry?.key ?? ""}:${effectiveMessages.length}:${showBottomThinkingBubble ? 1 : 0}`;
-    if (tailKey === prevTailKeyRef.current) return;
+    const tailKey = `${lastEntry?.key ?? ""}:${showBottomThinkingBubble ? 1 : 0}`;
+    const localSends = new Set(effectiveMessages.filter(isOptimisticChatMessage).map((m) => m.id));
+    for (const id of localSends) {
+      if (!optimisticSendsRef.current.has(id)) localScrollPendingRef.current = true;
+    }
+    optimisticSendsRef.current = localSends;
+    if (tailKey === prevTailKeyRef.current && !localScrollPendingRef.current) return;
     const wasInitial = !initialScrolledRef.current;
     prevTailKeyRef.current = tailKey;
 
-    const lastIsUser = lastEntry?.message?.role === "user";
-    if (wasInitial || nearBottomRef.current || lastIsUser) {
+    if (wasInitial || nearBottomRef.current || localScrollPendingRef.current) {
       initialScrolledRef.current = true;
       const timer = setTimeout(() => {
-        scrollRef.current?.scrollToEnd({ animated: !wasInitial });
+        if (wasInitial || localScrollPendingRef.current || nearBottomRef.current) {
+          localScrollPendingRef.current = false;
+          scrollRef.current?.scrollToEnd({ animated: !wasInitial });
+        }
       }, 24);
       return () => clearTimeout(timer);
     }
-  }, [effectiveMessages.length, entries, showBottomThinkingBubble]);
+  }, [effectiveMessages, entries, showBottomThinkingBubble]);
 
   const updateScrollDistance = useCallback(() => {
     const { contentHeight, layoutHeight, offsetY } = scrollMetricsRef.current;
@@ -395,25 +512,28 @@ export const ChatStream = memo(function ChatStream({
   const handleScroll = useCallback(
     (e: NativeSyntheticEvent<NativeScrollEvent>) => {
       const ne = e.nativeEvent;
+      const previousOffset = scrollMetricsRef.current.offsetY;
       scrollMetricsRef.current = {
         contentHeight: ne.contentSize.height,
         layoutHeight: ne.layoutMeasurement.height,
         offsetY: ne.contentOffset.y,
       };
       updateScrollDistance();
+      if (
+        initialScrolledRef.current && ne.contentOffset.y <= HISTORY_TRIGGER_OFFSET &&
+        ne.contentOffset.y < previousOffset && Date.now() - lastHistoryAttemptRef.current >= HISTORY_SCROLL_DEBOUNCE_MS
+      ) {
+        void handleLoadEarlier();
+      }
     },
-    [updateScrollDistance],
+    [handleLoadEarlier, updateScrollDistance],
   );
 
   const handleContentSizeChange = useCallback(
     (_w: number, h: number) => {
       const prevH = scrollMetricsRef.current.contentHeight;
       scrollMetricsRef.current.contentHeight = h;
-      if (loadingEarlierRef.current) {
-        loadingEarlierRef.current = false;
-        updateScrollDistance();
-        return;
-      }
+      if (pendingPrependRef.current) return;
       if (!initialScrolledRef.current || (nearBottomRef.current && h > prevH)) {
         initialScrolledRef.current = true;
         scrollRef.current?.scrollToEnd({ animated: false });
@@ -435,6 +555,7 @@ export const ChatStream = memo(function ChatStream({
         keyboardShouldPersistTaps="handled"
         onScroll={handleScroll}
         onContentSizeChange={handleContentSizeChange}
+        maintainVisibleContentPosition={Platform.OS === "web" ? undefined : NATIVE_HISTORY_ANCHOR}
         onLayout={(e) => {
           const nextH = e.nativeEvent.layout.height;
           const prevH = scrollMetricsRef.current.layoutHeight;
@@ -450,10 +571,12 @@ export const ChatStream = memo(function ChatStream({
           { paddingHorizontal: horizontalPad },
         ]}
       >
-        {hiddenCount > 0 ? (
-          <View style={styles.loadEarlierWrap}>
+        <View collapsable={false} style={beforeId ? styles.loadEarlierWrap : undefined}>
+          {beforeId ? (
             <Pressable
               accessibilityRole="button"
+              accessibilityState={{ busy: historyStatus === "loading", disabled: historyStatus === "loading" }}
+              disabled={historyStatus === "loading"}
               onPress={handleLoadEarlier}
               style={({ pressed }) => [
                 styles.loadEarlierBtn,
@@ -465,18 +588,21 @@ export const ChatStream = memo(function ChatStream({
                 },
               ]}
             >
-              <Icon name="ChevronUp" size={13} color={theme.colors.foregroundMuted} />
+              {historyStatus === "loading"
+                ? <ActivityIndicator size="small" color={theme.colors.foregroundMuted} />
+                : <Icon name="ChevronUp" size={13} color={theme.colors.foregroundMuted} />}
               <Text
                 style={[styles.loadEarlierText, { color: theme.colors.foregroundMuted }]}
               >
-                {t("streamLoadEarlier", { count: hiddenCount })}
+                {t(historyStatus === "loading" ? "streamLoadingHistory"
+                  : historyStatus === "error" ? "streamRetryHistory" : "streamLoadHistory")}
               </Text>
             </Pressable>
-          </View>
-        ) : null}
+          ) : null}
+        </View>
 
         {entries.map((entry) => (
-          <View key={entry.key} style={{ marginTop: entry.topSpacing }}>
+          <View key={entry.key} nativeID={`${STREAM_ENTRY_ID_PREFIX}${entry.key}`} style={{ marginTop: entry.topSpacing }}>
             {entry.dividerLabel ? (
               <View style={styles.dividerWrap}>
                 <Text
@@ -485,6 +611,18 @@ export const ChatStream = memo(function ChatStream({
                   {entry.dividerLabel}
                 </Text>
               </View>
+            ) : null}
+
+            {entry.channelLabel ? (
+              <Text style={[
+                styles.channelLabel,
+                {
+                  alignSelf: entry.message?.role === "user" ? "flex-end" : "flex-start",
+                  color: theme.colors.foregroundMuted,
+                },
+              ]}>
+                {t("bubbleExternalSource", { channel: entry.channelLabel })}
+              </Text>
             ) : null}
 
             {entry.orphanApproval ? (

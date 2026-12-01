@@ -1,27 +1,34 @@
 import type { PluginServerContext } from "@getpaseo/plugin/server";
 import {
   curateFeedRpc,
+  deleteMemoryFactRpc,
   deleteTriggerRpc,
   dismissSuggestionRpc,
   draftMissionRpc,
   ensureChiefBotRpc,
   executeFeedActionRpc,
   getBotSnapshotRpc,
+  inboundChannelMessageRpc,
   installPresetRpc,
+  listChatMessagesRpc,
+  listMemoryFactsRpc,
   listModelsRpc,
   manageNativeScheduleRpc,
   manageWorkerRpc,
   markFeedReadRpc,
   markMessagesReadRpc,
+  probeEventSensorsRpc,
   resolveApprovalRpc,
   runTriggerNowRpc,
   saveMemoryRpc,
   sendChatMessageRpc,
   setGlobalPauseRpc,
   submitWishRpc,
+  testChannelBridgeRpc,
   tidySessionsRpc,
   toggleTriggerRpc,
   updateButlerProfileRpc,
+  updateEventSensorRpc,
   upsertNativeScheduleRpc,
   upsertTriggerRpc,
   watchBotStateSubscription,
@@ -31,21 +38,38 @@ import { paseoBotSettings } from "./shared/settings.ts";
 import { ProactiveEngine } from "./server/engine.ts";
 import { registerBotAgentTools } from "./server/tools.ts";
 
+const IPC_ERROR_GUARD = Symbol.for("paseo.plugin.ipcChannelClosedGuard");
+if (!(process as unknown as Record<symbol, boolean>)[IPC_ERROR_GUARD]) {
+  (process as unknown as Record<symbol, boolean>)[IPC_ERROR_GUARD] = true;
+  process.on("error", (err: Error & { code?: string }) => {
+    if (err?.code === "ERR_IPC_CHANNEL_CLOSED" || err?.code === "EPIPE") return;
+    throw err;
+  });
+}
+
 export default function contribute(server: PluginServerContext) {
   const settingsHandle = server.registerSettings(paseoBotSettings);
   const engine = new ProactiveEngine();
   const ready = engine.start(server, settingsHandle);
   const removeToolsHook = registerBotAgentTools(server, engine);
+  let prewarmScheduled = false;
+  const attachAndPrewarm = (paseo: Parameters<ProactiveEngine["attachPaseo"]>[0]) => {
+    engine.attachPaseo(paseo);
+    if (!prewarmScheduled) {
+      prewarmScheduled = true;
+      void ready.then(() => engine.scheduleL1Prewarm(2_500)).catch(() => undefined);
+    }
+  };
 
   server.handle(getBotSnapshotRpc, async (_input, { paseo }) => {
-    engine.attachPaseo(paseo);
+    attachAndPrewarm(paseo);
     await ready;
     return engine.getSnapshot();
   });
 
   server.handle(watchBotSummarySubscription, (_input, { paseo, push, signal }) => {
     if (signal.aborted) return;
-    engine.attachPaseo(paseo);
+    attachAndPrewarm(paseo);
     void ready
       .then(async () => {
         if (signal.aborted) return;
@@ -62,7 +86,7 @@ export default function contribute(server: PluginServerContext) {
 
   server.handle(watchBotStateSubscription, (_input, { paseo, push, signal }) => {
     if (signal.aborted) return;
-    engine.attachPaseo(paseo);
+    attachAndPrewarm(paseo);
     void ready
       .then(async () => {
         if (signal.aborted) return;
@@ -96,15 +120,25 @@ export default function contribute(server: PluginServerContext) {
   });
 
   server.handle(sendChatMessageRpc, async (input, { paseo }) => {
-    engine.attachPaseo(paseo);
+    attachAndPrewarm(paseo);
     await ready;
-    return engine.sendChatMessage(input);
+    const res = await engine.sendChatMessage(input);
+    if (!engine.store.get().l1AgentId) {
+      engine.scheduleL1Prewarm(3_000);
+    }
+    return res;
   });
 
   server.handle(markMessagesReadRpc, async ({ upToMessageId }, { paseo }) => {
     engine.attachPaseo(paseo);
     await ready;
     return engine.markMessagesRead(upToMessageId);
+  });
+
+  server.handle(listChatMessagesRpc, async ({ beforeId, limit }, { paseo }) => {
+    engine.attachPaseo(paseo);
+    await ready;
+    return engine.listChatMessages({ beforeId, limit });
   });
 
   server.handle(updateButlerProfileRpc, async (input, { paseo }) => {
@@ -254,6 +288,18 @@ export default function contribute(server: PluginServerContext) {
     return { ok: true, path };
   });
 
+  server.handle(listMemoryFactsRpc, async (input, { paseo }) => {
+    engine.attachPaseo(paseo);
+    await ready;
+    return engine.listMemoryFacts(input);
+  });
+
+  server.handle(deleteMemoryFactRpc, async ({ id }, { paseo }) => {
+    engine.attachPaseo(paseo);
+    await ready;
+    return engine.deleteMemoryFact(id);
+  });
+
   server.handle(setGlobalPauseRpc, async ({ paused }, { paseo }) => {
     engine.attachPaseo(paseo);
     await ready;
@@ -265,6 +311,31 @@ export default function contribute(server: PluginServerContext) {
     engine.attachPaseo(paseo);
     await ready;
     return engine.tidySessions(input);
+  });
+
+  server.handle(updateEventSensorRpc, async (input, { paseo }) => {
+    engine.attachPaseo(paseo);
+    await ready;
+    return engine.updateEventSensor(input);
+  });
+
+  server.handle(probeEventSensorsRpc, async ({ id }, { paseo }) => {
+    engine.attachPaseo(paseo);
+    await ready;
+    const sensors = await engine.probeEventSensors(id);
+    return { sensors };
+  });
+
+  server.handle(inboundChannelMessageRpc, async (input, { paseo }) => {
+    attachAndPrewarm(paseo);
+    await ready;
+    return engine.handleInboundChannelMessage(input);
+  });
+
+  server.handle(testChannelBridgeRpc, async (_input, { paseo }) => {
+    engine.attachPaseo(paseo);
+    await ready;
+    return engine.testChannelBridge();
   });
 
   return async () => {

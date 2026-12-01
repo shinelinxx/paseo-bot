@@ -19,6 +19,7 @@ import {
   executeFeedActionRpc,
   type ChatInlineLink,
   type ChatMessage,
+  type ChatMessageImage,
   type FeedAction,
 } from "../shared/contracts";
 import type { TranslateFn } from "./ConsoleModals";
@@ -54,7 +55,9 @@ interface WebContainerLike {
 
 const MARKDOWN_SYNTAX_RE =
   /(\*\*|__|`|\]\(|https?:\/\/|paseo:\/\/|^\s*(?:#{1,6}\s|[-*+]\s|\d+\.\s|>\s)|\|.+\|)/m;
-const INLINE_LINK_SIGNAL_RE = /https?:\/\/|paseo:\/\/|\]\(/i;
+const INLINE_LINK_SIGNAL_RE = /https?:\/\/|paseo:\/\/|file:\/\/|\]\(/i;
+// Consume fenced and inline code first so example links stay literal.
+const MARKDOWN_LINK_RE = /^`{3,}[^\n]*\n[\s\S]*?(?:^\s*`{3,}[^\n]*|(?![\s\S]))|~~~[^\n]*\n[\s\S]*?(?:^\s*~~~[^\n]*|(?![\s\S]))|`+[^`\n]+`+|(?<!!)(?<!\\)\[([^\]\n]+)\]\(<?((?:paseo:\/\/agent\/|https?:\/\/|file:\/\/)[^)>\s]+)>?(?:\s+"[^"\n]*")?\)/gim;
 
 function hasMarkdownSyntax(text: string): boolean {
   return MARKDOWN_SYNTAX_RE.test(text);
@@ -177,24 +180,6 @@ const styles = StyleSheet.create({
     lineHeight: 17,
     fontWeight: "500",
     textDecorationLine: "underline",
-  },
-  footerMetaRow: {
-    flexDirection: "row",
-    flexWrap: "wrap",
-    alignItems: "center",
-    gap: 14,
-    paddingTop: 2,
-  },
-  detailsToggleBtn: {
-    paddingVertical: 2,
-  },
-  detailsToggleText: {
-    fontSize: 12,
-    fontWeight: "500",
-  },
-  detailsExpandedBox: {
-    borderTopWidth: StyleSheet.hairlineWidth,
-    paddingTop: 8,
   },
   copyIconBtn: {
     width: 26,
@@ -429,34 +414,73 @@ function extractSupplementalLinks(
   const extras: ChatInlineLink[] = [];
   const seenUrls = new Set<string>();
 
-  if (Platform.OS !== "web" && INLINE_LINK_SIGNAL_RE.test(text)) {
-    const mdRegex = /\[([^\]]+)\]\((paseo:\/\/agent\/[^)\s]+|https?:\/\/[^)\s]+)\)/g;
-    let match: RegExpExecArray | null = null;
-    while ((match = mdRegex.exec(text)) !== null) {
-      const label = match[1].trim();
-      const url = match[2].trim();
-      if (url && !seenUrls.has(url)) {
-        seenUrls.add(url);
-        extras.push({
-          label,
-          url,
-          kind: url.startsWith("paseo://agent/") ? "agent" : "external",
-        });
-      }
+  for (const [, label, url] of text.matchAll(MARKDOWN_LINK_RE)) {
+    if (!url || seenUrls.has(url)) continue;
+    seenUrls.add(url);
+    const kind = /^file:/i.test(url) ? "file" : url.startsWith("paseo://agent/") ? "agent" : "external";
+    if (Platform.OS !== "web" || kind === "file") {
+      extras.push({ label: label.trim(), url, kind });
     }
   }
 
   for (const lnk of explicitLinks) {
     const url = lnk.url.trim();
     if (!url || seenUrls.has(url)) continue;
-    if (Platform.OS === "web" && text.includes(`(${url})`)) {
-      continue;
-    }
     seenUrls.add(url);
     extras.push(lnk);
   }
 
   return extras;
+}
+
+function renderableMarkdown(text: string): string {
+  return text.replace(MARKDOWN_LINK_RE, (link, label?: string, url?: string) =>
+    label && url && /^file:/i.test(url) ? label : link,
+  );
+}
+
+function fileLinkPath(url: string): string {
+  if (!/^file:\/\//i.test(url)) return url;
+  const path = url.replace(/^file:\/\/localhost\//i, "file:///").slice("file://".length);
+  const localPath = /^\/[a-z]:\//i.test(path) ? path.slice(1) : path;
+  const hostPath = localPath.startsWith("/") || /^[a-z]:\//i.test(localPath)
+    ? localPath
+    : `//${localPath}`;
+  try {
+    return decodeURIComponent(hostPath);
+  } catch {
+    return hostPath;
+  }
+}
+
+function ImagePreview({ image, index, single, theme, t }: {
+  image: ChatMessageImage;
+  index: number;
+  single: boolean;
+  theme: PluginTheme;
+  t: TranslateFn;
+}) {
+  const [failedUri, setFailedUri] = useState<string>();
+  const name = image.name || t("bubbleImageLabel", { index });
+  if (image.previewUri && image.previewUri !== failedUri) {
+    return (
+      <Image
+        source={{ uri: image.previewUri }}
+        accessibilityLabel={name}
+        onError={() => setFailedUri(image.previewUri)}
+        style={single ? styles.userImageThumbSingle : styles.userImageThumbMulti}
+        resizeMode="cover"
+      />
+    );
+  }
+  return (
+    <View style={[styles.userImageFallbackChip, { backgroundColor: theme.colors.surface0 }]}>
+      <Icon name="Image" size={12} color={theme.colors.accent} />
+      <Text style={[styles.userImageFallbackText, { color: theme.colors.foreground }]}>
+        {t("bubbleImageUnavailable", { name })}
+      </Text>
+    </View>
+  );
 }
 
 export interface ChatBubbleProps {
@@ -479,7 +503,6 @@ export const ChatBubble = memo(function ChatBubble({
   const toast = useToast();
   const bubbleContainerRef = useRef<View>(null);
 
-  const [detailsOpen, setDetailsOpen] = useState(false);
   const [hovered, setHovered] = useState(false);
   const [tappedCopyVisible, setTappedCopyVisible] = useState(false);
 
@@ -493,29 +516,27 @@ export const ChatBubble = memo(function ChatBubble({
       message.details.trim().length > 0 &&
       message.details.trim() !== message.text.trim(),
   );
-  const fullDetailsReplacesPreview = Boolean(
-    hasDistinctDetails &&
-      message.details!.trim().startsWith(message.text.trim().slice(0, 42)),
-  );
-  const visibleMarkdownText =
-    detailsOpen && fullDetailsReplacesPreview
-      ? message.details!
-      : detailsOpen && hasDistinctDetails
-        ? `${message.text}\n${message.details!}`
-        : message.text;
+  const isQuietRow = message.role === "system" ||
+    message.kind === "memory_update" || message.kind === "status_note";
 
   const shouldBindWebAnchorCapture = useMemo(
     () =>
       Platform.OS === "web" &&
       message.role === "assistant" &&
-      INLINE_LINK_SIGNAL_RE.test(visibleMarkdownText),
-    [message.role, visibleMarkdownText],
+      INLINE_LINK_SIGNAL_RE.test(message.text),
+    [message.role, message.text],
   );
 
   const handleNavigateUrl = useCallback(
     (rawUrl: string, kind?: ChatInlineLink["kind"]) => {
       const url = rawUrl.trim();
       if (!url) return;
+      if (kind === "file" || /^file:\/\//i.test(url)) {
+        void copyText(fileLinkPath(url))
+          .then(() => toast.show(t("bubbleFilePathCopied"), { variant: "success" }))
+          .catch(() => toast.error(t("bubbleFilePathCopyFailed")));
+        return;
+      }
       if (url.startsWith("paseo://agent/")) {
         const rawId = url.slice("paseo://agent/".length).trim();
         const agentId = rawId ? decodeURIComponent(rawId) : "";
@@ -532,7 +553,7 @@ export const ChatBubble = memo(function ChatBubble({
         });
       }
     },
-    [onOpenAgent, toast],
+    [onOpenAgent, t, toast],
   );
 
   // Only bind Web DOM click capture when the bubble actually contains link syntax
@@ -546,7 +567,7 @@ export const ChatBubble = memo(function ChatBubble({
       if (!anchor) return;
       const href = (anchor.getAttribute?.("href") ?? anchor.href ?? "").trim();
       if (!href) return;
-      if (href.startsWith("paseo://agent/") || /^https?:\/\//i.test(href)) {
+      if (href.startsWith("paseo://agent/") || /^(?:https?|file):\/\//i.test(href)) {
         ev.preventDefault?.();
         ev.stopPropagation?.();
         handleNavigateUrl(href);
@@ -557,27 +578,23 @@ export const ChatBubble = memo(function ChatBubble({
     return () => {
       el.removeEventListener?.("click", onClickCapture, true);
     };
-  }, [handleNavigateUrl, shouldBindWebAnchorCapture]);
+  }, [handleNavigateUrl, isQuietRow, shouldBindWebAnchorCapture]);
 
   const handleCopy = useCallback(() => {
-    const fullText =
-      message.details && detailsOpen
-        ? `${message.text}\n\n${message.details}`
-        : message.text;
-    void copyText(fullText)
+    void copyText(message.text)
       .then(() => {
         setTappedCopyVisible(false);
         toast.show(t("copiedToast"), { variant: "success" });
       })
       .catch(() => undefined);
-  }, [detailsOpen, message.details, message.text, t, toast]);
+  }, [t, toast, message.text]);
 
   const supplementalLinks = useMemo(
     () =>
       message.role === "assistant"
-        ? extractSupplementalLinks(message.text, message.links ?? [])
+        ? extractSupplementalLinks(isQuietRow ? "" : message.text, message.links ?? [])
         : [],
-    [message.links, message.role, message.text],
+    [isQuietRow, message.links, message.role, message.text],
   );
 
   const cleanAgentId =
@@ -595,7 +612,7 @@ export const ChatBubble = memo(function ChatBubble({
   const alreadyLinkedInlineOnWeb = Boolean(
     Platform.OS === "web" &&
       targetAgentUri &&
-      visibleMarkdownText.includes(`(${targetAgentUri})`),
+      [...message.text.matchAll(MARKDOWN_LINK_RE)].some((match) => match[2] === targetAgentUri),
   );
   const needsSessionJumpFallback =
     message.kind === "proactive" || hasDistinctDetails;
@@ -628,20 +645,13 @@ export const ChatBubble = memo(function ChatBubble({
       .slice(0, 2);
   }, [cleanAgentId, hasAnyRenderedAgentLink, message.quickActions, message.role]);
 
-  const useMarkdownForPrimaryText = useMemo(
-    () =>
-      message.role === "assistant" &&
-      ((detailsOpen && fullDetailsReplacesPreview) || hasMarkdownSyntax(message.text)),
-    [detailsOpen, fullDetailsReplacesPreview, message.role, message.text],
-  );
 
   // 1. Quiet system / memory update / status note row
-  if (
-    message.role === "system" ||
-    message.kind === "memory_update" ||
-    message.kind === "status_note"
-  ) {
+  if (isQuietRow) {
     const iconName = message.kind === "memory_update" ? "Sparkles" : "Check";
+    const progressLink = message.kind === "status_note"
+      ? supplementalLinks.find((link) => link.kind === "agent")
+      : undefined;
     return (
       <View style={styles.statusRowWrap}>
         <View style={[styles.statusPill, { backgroundColor: theme.colors.surface1 }]}>
@@ -650,6 +660,18 @@ export const ChatBubble = memo(function ChatBubble({
             {message.text}
           </Text>
         </View>
+        {progressLink ? (
+          <Pressable
+            accessibilityRole="link"
+            onPress={() => handleNavigateUrl(progressLink.url, progressLink.kind)}
+            style={styles.inlineLinkRow}
+          >
+            <Text style={[styles.sessionJumpText, { color: theme.colors.accent }]}>
+              {progressLink.label}
+            </Text>
+            <Icon name="ArrowUpRight" size={12} color={theme.colors.accent} />
+          </Pressable>
+        ) : null}
       </View>
     );
   }
@@ -673,40 +695,16 @@ export const ChatBubble = memo(function ChatBubble({
         >
           {images.length > 0 ? (
             <View style={styles.userImagesGrid}>
-              {images.map((img, idx) =>
-                img.previewUri ? (
-                  <Image
-                    key={`${message.id}_img_${idx}`}
-                    source={{ uri: img.previewUri }}
-                    accessibilityLabel={img.name || t("bubbleImageLabel", { index: idx + 1 })}
-                    style={
-                      images.length === 1
-                        ? styles.userImageThumbSingle
-                        : styles.userImageThumbMulti
-                    }
-                    resizeMode="cover"
-                  />
-                ) : (
-                  <View
-                    key={`${message.id}_img_${idx}`}
-                    style={[
-                      styles.userImageFallbackChip,
-                      { backgroundColor: theme.colors.surface0 },
-                    ]}
-                  >
-                    <Icon name="Image" size={12} color={theme.colors.accent} />
-                    <Text
-                      numberOfLines={1}
-                      style={[
-                        styles.userImageFallbackText,
-                        { color: theme.colors.foreground },
-                      ]}
-                    >
-                      {img.name || t("bubbleImageLabel", { index: idx + 1 })}
-                    </Text>
-                  </View>
-                ),
-              )}
+              {images.map((img, idx) => (
+                <ImagePreview
+                  key={idx}
+                  image={img}
+                  index={idx + 1}
+                  single={images.length === 1}
+                  theme={theme}
+                  t={t}
+                />
+              ))}
             </View>
           ) : null}
 
@@ -768,12 +766,8 @@ export const ChatBubble = memo(function ChatBubble({
           ]}
         >
           {trimmedText.length > 0 ? (
-            useMarkdownForPrimaryText ? (
-              <Markdown>
-                {detailsOpen && fullDetailsReplacesPreview
-                  ? message.details!
-                  : message.text}
-              </Markdown>
+            hasMarkdownSyntax(message.text) ? (
+              <Markdown>{renderableMarkdown(message.text)}</Markdown>
             ) : (
               <Text
                 selectable
@@ -785,17 +779,6 @@ export const ChatBubble = memo(function ChatBubble({
                 {message.text}
               </Text>
             )
-          ) : null}
-
-          {detailsOpen && hasDistinctDetails && !fullDetailsReplacesPreview ? (
-            <View
-              style={[
-                styles.detailsExpandedBox,
-                { borderTopColor: theme.colors.border },
-              ]}
-            >
-              <Markdown>{message.details!}</Markdown>
-            </View>
           ) : null}
 
           {supplementalLinks.length > 0 ? (
@@ -830,42 +813,17 @@ export const ChatBubble = memo(function ChatBubble({
             </View>
           ) : null}
 
-          {hasDistinctDetails || showDirectSessionLink ? (
-            <View style={styles.footerMetaRow}>
-              {hasDistinctDetails ? (
-                <Pressable
-                  accessibilityRole="button"
-                  onPress={() => setDetailsOpen((v) => !v)}
-                  style={styles.detailsToggleBtn}
-                >
-                  <Text
-                    style={[
-                      styles.detailsToggleText,
-                      { color: theme.colors.foregroundMuted },
-                    ]}
-                  >
-                    {detailsOpen
-                      ? t("bubbleCollapseDetails")
-                      : t("bubbleExpandDetails")}
-                  </Text>
-                </Pressable>
-              ) : null}
-
-              {showDirectSessionLink ? (
-                <Pressable
-                  accessibilityRole="link"
-                  onPress={() => onOpenAgent(cleanAgentId)}
-                  style={styles.inlineLinkRow}
-                >
-                  <Text
-                    style={[styles.sessionJumpText, { color: theme.colors.accent }]}
-                  >
-                    {t("bubbleOpenSession")}
-                  </Text>
-                  <Icon name="ArrowUpRight" size={12} color={theme.colors.accent} />
-                </Pressable>
-              ) : null}
-            </View>
+          {showDirectSessionLink ? (
+            <Pressable
+              accessibilityRole="link"
+              onPress={() => onOpenAgent(cleanAgentId)}
+              style={styles.inlineLinkRow}
+            >
+              <Text style={[styles.sessionJumpText, { color: theme.colors.accent }]}>
+                {t("bubbleOpenSession")}
+              </Text>
+              <Icon name="ArrowUpRight" size={12} color={theme.colors.accent} />
+            </Pressable>
           ) : null}
 
           {showThinkingDots ? (

@@ -102,8 +102,6 @@ const GENERIC_TOPIC_STOPWORDS = new Set([
   "workspace",
   "session",
   "general",
-  "moneymaker",
-  "moneyprinter",
   "knowledgebase",
   "antigravity",
   "amazon",
@@ -180,6 +178,60 @@ export function isInternalBotTitle(title: string | null | undefined): boolean {
   );
 }
 
+const PROTECTED_COMPANY_LABEL_KEYS = [
+  "company",
+  "dept",
+  "lifecycle",
+  "agent-company",
+  "company.role",
+  "company.dept",
+  "company.lifecycle",
+  "paseo-company/role",
+  "paseo-company/dept",
+  "agent-company/role",
+  "agent-company/dept",
+] as const;
+
+/**
+ * Unified AI Company department session whitelist (T-011).
+ * Any agent carrying non-empty `labels.company`, `labels.dept`, `labels.lifecycle`,
+ * or compatible `agent-company` / `paseo-company` labels is strictly protected from
+ * automatic renaming, merging, archiving, or duplicate-session hints.
+ */
+export function isProtectedCompanyAgent(
+  agent: { labels?: Record<string, unknown> | null } | null | undefined,
+): boolean {
+  if (!agent || typeof agent !== "object") return false;
+  const rawLabels = agent.labels;
+  if (!rawLabels || typeof rawLabels !== "object" || Array.isArray(rawLabels)) return false;
+
+  const labels = rawLabels as Record<string, unknown>;
+  // T-050: Always protect resident butler-general concierge and explicitly protected bot sessions
+  if (
+    labels["paseo-bot/role"] === "butler-general" ||
+    labels["paseo-bot/protected"] === "true" ||
+    labels["paseo-bot/protected"] === true
+  ) {
+    return true;
+  }
+  for (const key of PROTECTED_COMPANY_LABEL_KEYS) {
+    const val = labels[key];
+    if (typeof val === "string" && val.trim().length > 0) return true;
+  }
+  for (const [key, val] of Object.entries(labels)) {
+    if (
+      (key.startsWith("agent-company/") ||
+        key.startsWith("paseo-company/") ||
+        key.startsWith("company.")) &&
+      typeof val === "string" &&
+      val.trim().length > 0
+    ) {
+      return true;
+    }
+  }
+  return false;
+}
+
 export function hasStructuredPrefix(title: string | null | undefined): boolean {
   if (!title) return false;
   const trimmed = title.trim();
@@ -219,28 +271,18 @@ export function needsSessionAutoRename(
 
 export function inferSessionCategory(text: string, cwd = ""): string {
   const combined = `${text}\n${cwd}`;
-  if (/养号|adspower|k1fi[a-z0-9]*|bringingchichi|指纹浏览器/iu.test(combined)) {
-    return "养号";
-  }
   if (
-    /bfmr|buyinggroup|美亚|撸货|上车|报单|order\.shinelin|未发货订单|commit\s*链接/iu.test(
-      combined,
-    )
-  ) {
-    return "撸货";
-  }
-  if (
-    /multigravity|voice-clean|mcp-hub|paseo-mcp-hub|model-switch|antigravity-console|antigravity-accounts|paseo-bot|自研插件|插件设计|插件/iu.test(
+    /voice-clean|mcp-hub|paseo-mcp-hub|model-switch|antigravity-console|antigravity-accounts|paseo-bot|自研插件|插件设计|插件/iu.test(
       text,
     ) ||
     cwd.includes("/paseo-bot")
   ) {
     return "插件";
   }
-  if (/路由器|代理|子域名|shinelin\.net|dns|cloudflare|openwrt|miwifi/iu.test(text)) {
+  if (/路由器|代理|子域名|dns|cloudflare|openwrt/iu.test(text)) {
     return "网络";
   }
-  if (/ibkr|trader|量化|期权|回测|交易策略/iu.test(combined)) {
+  if (/trader|量化|期权|回测|交易策略/iu.test(combined)) {
     return "量化";
   }
   if (/00-inbox|obsidian|wiki|知识库|笔记整理/iu.test(text)) {
@@ -249,7 +291,6 @@ export function inferSessionCategory(text: string, cwd = ""): string {
   if (/paseo|provider|会话整理|工作区|手机端|语音转文字/iu.test(text)) {
     return "Paseo";
   }
-  if (cwd.includes("MoneyPrinter") || cwd.includes("MoneyMaker")) return "撸货";
   if (cwd.includes("KnowledgeBase") && /搭建|架构|规范|目录/u.test(text)) return "知识库";
   return "日常";
 }
@@ -420,7 +461,7 @@ export function extractTopicFingerprint(text: string): TopicFingerprint {
   while ((m = entityRe.exec(cleaned)) !== null) {
     const raw = m[0].replace(/^\d+\//, "");
     if (GENERIC_TOPIC_STOPWORDS.has(raw)) continue;
-    if (/^(http|https|json|html|true|false|null|users|shinelin|documents|gmail|com)$/.test(raw)) {
+    if (/^(http|https|json|html|true|false|null|users|documents|gmail|com)$/.test(raw)) {
       continue;
     }
     if (raw.includes("@")) {
@@ -625,7 +666,6 @@ export async function renamePaseoAgentViaCli(input: {
 
 function defaultHubTitleForDirectory(cwd: string, projectLabel: string): string {
   const base = path.basename(cwd);
-  if (base === "MoneyPrinter" || base === "MoneyMaker") return `📌 美亚撸货 · ${base}`;
   if (base === "KnowledgeBase") return "📌 知识库中枢 · KnowledgeBase";
   if (base === "paseo") return "📌 插件与工具 · paseo";
   return `📌 常驻主控 · ${projectLabel || base}`;
@@ -698,6 +738,7 @@ export async function analyzeSessionsForTidy(input: {
   }
 
   const candidateAgents: PaseoAgent[] = [];
+  const protectedCompanyWorkspaceIds = new Set<string>();
   for (const entry of agtRes.entries ?? []) {
     const a = entry.agent;
     if (!a || a.archivedAt) continue;
@@ -706,11 +747,16 @@ export async function analyzeSessionsForTidy(input: {
     const labels = (rec.labels && typeof rec.labels === "object"
       ? (rec.labels as Record<string, string>)
       : {}) as Record<string, string>;
+    if (isProtectedCompanyAgent({ labels })) {
+      if (a.workspaceId) protectedCompanyWorkspaceIds.add(a.workspaceId);
+      continue;
+    }
     if (
       labels["paseo-bot/role"] === "scout" ||
       labels["paseo-bot/role"] === "worker" ||
       labels["paseo-bot/role"] === "butler-l1" ||
-      labels["paseo-bot/role"] === "butler-exec"
+      labels["paseo-bot/role"] === "butler-exec" ||
+      labels["paseo-bot/role"] === "sensor-triage"
     ) {
       continue;
     }
@@ -826,11 +872,11 @@ export async function analyzeSessionsForTidy(input: {
         path.basename(cwd);
       const hubTitle = defaultHubTitleForDirectory(cwd, projectLabel);
 
-      // Prefer an existing clean general-named workspace (like "知识库搭建" or "Amazon撸货") or an empty workspace we can repurpose!
+      // Prefer an existing clean general-named workspace (like "知识库搭建" or "日常总控") or an empty workspace we can repurpose!
       const reusable =
         list.find((w) => {
           const t = (w.title ?? "").trim();
-          return /^(知识库搭建|Amazon撸货|日常总控|主工作区)$/iu.test(t);
+          return /^(知识库搭建|日常总控|主工作区)$/iu.test(t);
         }) ??
         list.find((w) => !(w.title ?? "").trim() && (agentsByWorkspace.get(w.id)?.length ?? 0) === 0);
 
@@ -929,6 +975,7 @@ export async function analyzeSessionsForTidy(input: {
           ws.workspaceKind !== "worktree" &&
           !ws.pinnedAt &&
           !designatedHubWorkspaceIds.has(ws.id) &&
+          !protectedCompanyWorkspaceIds.has(ws.id) &&
           ws.id !== keeper.workspaceId &&
           ws.id !== input.chiefWorkspaceId &&
           !activeTerminalWsIds.has(ws.id) &&
@@ -1003,6 +1050,7 @@ export async function analyzeSessionsForTidy(input: {
         ws.workspaceKind !== "worktree" &&
         !ws.pinnedAt &&
         !designatedHubWorkspaceIds.has(ws.id) &&
+        !protectedCompanyWorkspaceIds.has(ws.id) &&
         ws.id !== input.chiefWorkspaceId &&
         !activeTerminalWsIds.has(ws.id) &&
         remainingInWs.length === 0,
@@ -1027,7 +1075,13 @@ export async function analyzeSessionsForTidy(input: {
 
   // Empty shell workspaces (0 active agents, 0 terminals, not pinned, not repurposed as hub)
   for (const ws of activeWorkspaces) {
-    if (archivedWorkspaceIds.has(ws.id) || designatedHubWorkspaceIds.has(ws.id)) continue;
+    if (
+      archivedWorkspaceIds.has(ws.id) ||
+      designatedHubWorkspaceIds.has(ws.id) ||
+      protectedCompanyWorkspaceIds.has(ws.id)
+    ) {
+      continue;
+    }
     if (ws.pinnedAt || ws.workspaceKind === "worktree" || ws.id === input.chiefWorkspaceId) continue;
     if (activeTerminalWsIds.has(ws.id)) continue;
     const wsAgents = agentsByWorkspace.get(ws.id) ?? [];
@@ -1064,6 +1118,7 @@ export async function analyzeSessionsForTidy(input: {
       ws &&
         !designatedHubWorkspaceIds.has(ws.id) &&
         !archivedWorkspaceIds.has(ws.id) &&
+        !protectedCompanyWorkspaceIds.has(ws.id) &&
         ws.workspaceKind !== "worktree" &&
         (agentsByWorkspace.get(ws.id)?.length ?? 0) === 1 &&
         (!wsTitle || wsTitle === e.currentTitle || needsSessionAutoRename(wsTitle, e.firstUser)) &&

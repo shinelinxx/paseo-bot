@@ -1,15 +1,19 @@
 import {
   useRpc,
   useSettings,
+  useTranslation,
   type PluginSurfaceProps,
+  type SettingsState,
 } from "@getpaseo/plugin/client";
 import {
+  copyText,
   Icon,
   Loading,
   Modal,
   SettingsAction,
   SettingsCard,
   SettingsInput,
+  SettingsRow,
   SettingsSection,
   SettingsSelect,
   SettingsSwitch,
@@ -19,10 +23,13 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { Pressable, StyleSheet, Text, TextInput, View } from "react-native";
 import {
   listModelsRpc,
+  testChannelBridgeRpc,
   updateButlerProfileRpc,
   type CatalogProvider,
 } from "../shared/contracts";
 import { paseoBotSettings, type BotSettings } from "../shared/settings";
+import type { TranslateFn } from "./ConsoleModals";
+import { messages } from "./i18n";
 import { optimisticUpdateButlerProfile } from "./store";
 
 const WISH_MODE_OPTIONS = [
@@ -33,6 +40,10 @@ const WISH_MODE_OPTIONS = [
 const styles = StyleSheet.create({
   errorWrap: { padding: 16, gap: 12 },
   container: { gap: 20 },
+  bridgeTokenField: { flex: 1, minWidth: 0, gap: 4 },
+  bridgeTokenInput: { width: "100%", borderWidth: 1, borderRadius: 8, padding: 8 },
+  bridgeTokenActions: { flexDirection: "row", flexWrap: "wrap", gap: 4 },
+  bridgeTokenAction: { paddingVertical: 8, paddingHorizontal: 6 },
   pickerContent: {
     paddingHorizontal: 0,
     paddingVertical: 0,
@@ -131,6 +142,277 @@ function buildModelSelectOptions(
     });
   }
   return options;
+}
+
+type BridgeField =
+  | "channelBridgeEnabled"
+  | "channelBridgeOutboundUrl"
+  | "channelBridgeOutboundToken"
+  | "channelBridgeInboundToken"
+  | "approvalPublicBaseUrl"
+  | "channelBridgeQuietHoursEnabled"
+  | "channelBridgeQuietHoursStart"
+  | "channelBridgeQuietHoursEnd";
+type BridgeDraft = Partial<Pick<BotSettings, BridgeField>>;
+type ReadySettings = Extract<SettingsState<typeof paseoBotSettings.schema>, { status: "ready" }>;
+
+const CLOCK_TIME = /^(?:[01]\d|2[0-3]):[0-5]\d$/;
+
+function BridgeTokenField({ label, hint, value, disabled, onChange, theme, t }: {
+  label: string;
+  hint: string;
+  value: string;
+  disabled: boolean;
+  onChange: (value: string) => void;
+  theme: PluginSurfaceProps["theme"];
+  t: TranslateFn;
+}) {
+  const [visible, setVisible] = useState(false);
+  const toast = useToast();
+
+  const generate = () => {
+    try {
+      const bytes = globalThis.crypto.getRandomValues(new Uint8Array(32));
+      onChange(Array.from(bytes, (byte) => byte.toString(16).padStart(2, "0")).join(""));
+      setVisible(false);
+    } catch {
+      toast.error(t("bridgeGenerateUnavailable"));
+    }
+  };
+
+  const copy = async () => {
+    try {
+      await copyText(value.trim());
+      toast.show(t("bridgeCopied"), { variant: "success" });
+    } catch {
+      toast.error(t("bridgeCopyFailed"));
+    }
+  };
+
+  const actions = [
+    { label: t(visible ? "bridgeHide" : "bridgeShow"), run: () => setVisible(!visible), disabled: !value },
+    { label: t("bridgeGenerate"), run: generate, disabled },
+    { label: t("bridgeCopy"), run: () => void copy(), disabled: !value.trim() },
+  ];
+
+  return (
+    <SettingsRow label={label} hint={hint}>
+      <View style={styles.bridgeTokenField}>
+        <TextInput
+          accessibilityLabel={label}
+          value={value}
+          onChangeText={onChange}
+          editable={!disabled}
+          secureTextEntry={!visible}
+          autoCapitalize="none"
+          autoComplete="off"
+          autoCorrect={false}
+          spellCheck={false}
+          style={[styles.bridgeTokenInput, { color: theme.colors.foreground, borderColor: theme.colors.border }]}
+        />
+        <View style={styles.bridgeTokenActions}>
+          {actions.map((action) => (
+            <Pressable
+              key={action.label}
+              accessibilityRole="button"
+              accessibilityLabel={`${label} · ${action.label}`}
+              accessibilityState={{ disabled: action.disabled }}
+              disabled={action.disabled}
+              onPress={action.run}
+              style={styles.bridgeTokenAction}
+            >
+              <Text style={{ color: action.disabled ? theme.colors.foregroundMuted : theme.colors.accent }}>
+                {action.label}
+              </Text>
+            </Pressable>
+          ))}
+        </View>
+      </View>
+    </SettingsRow>
+  );
+}
+
+function ChannelBridgeSettings({ settings, theme }: {
+  settings: ReadySettings;
+  theme: PluginSurfaceProps["theme"];
+}) {
+  const { t } = useTranslation(messages);
+  const toast = useToast();
+  const testBridge = useRpc(testChannelBridgeRpc);
+  const [patch, setPatch] = useState<BridgeDraft>({});
+  const [pending, setPending] = useState<"save" | "test" | null>(null);
+  const actionInFlight = useRef(false);
+  const current = { ...settings.values, ...patch };
+  const dirty = Object.keys(patch).length > 0;
+  const busy = settings.saving || pending !== null;
+  const outboundUrl = current.channelBridgeOutboundUrl.trim();
+
+  const update = <Key extends BridgeField>(key: Key, value: BotSettings[Key]) => {
+    setPatch((previous) => {
+      if (value === settings.values[key]) {
+        const next = { ...previous };
+        delete next[key];
+        return next;
+      }
+      return { ...previous, [key]: value };
+    });
+  };
+
+  const save = async () => {
+    if (busy || !dirty || actionInFlight.current) return;
+    if (outboundUrl) {
+      try {
+        const url = new URL(outboundUrl);
+        if (!url.hostname || !["http:", "https:"].includes(url.protocol)) throw new Error();
+      } catch {
+        toast.error(t("bridgeInvalidUrl"));
+        return;
+      }
+    }
+    const approvalPublicBaseUrl = current.approvalPublicBaseUrl.trim().replace(/\/+$/, "");
+    if (approvalPublicBaseUrl) {
+      try {
+        const url = new URL(approvalPublicBaseUrl);
+        if (!url.hostname || !["http:", "https:"].includes(url.protocol)) throw new Error();
+      } catch {
+        toast.error(t("bridgeInvalidApprovalUrl"));
+        return;
+      }
+    }
+    const start = current.channelBridgeQuietHoursStart.trim();
+    const end = current.channelBridgeQuietHoursEnd.trim();
+    if (!CLOCK_TIME.test(start) || !CLOCK_TIME.test(end)) {
+      toast.error(t("bridgeInvalidTime"));
+      return;
+    }
+
+    actionInFlight.current = true;
+    setPending("save");
+    try {
+      const saved = await settings.save({
+        ...current,
+        channelBridgeOutboundUrl: outboundUrl,
+        channelBridgeOutboundToken: current.channelBridgeOutboundToken.trim(),
+        channelBridgeInboundToken: current.channelBridgeInboundToken.trim(),
+        approvalPublicBaseUrl,
+        channelBridgeQuietHoursStart: start,
+        channelBridgeQuietHoursEnd: end,
+      }, settings.revision);
+      if (!saved) {
+        toast.error(t("bridgeSaveFailed"));
+        return;
+      }
+      setPatch({});
+      toast.show(t("bridgeSaved"), { variant: "success" });
+    } catch {
+      toast.error(t("bridgeSaveFailed"));
+    } finally {
+      actionInFlight.current = false;
+      setPending(null);
+    }
+  };
+
+  const sendTest = async () => {
+    if (busy || dirty || !outboundUrl || actionInFlight.current) return;
+    actionInFlight.current = true;
+    setPending("test");
+    try {
+      const result = await testBridge({});
+      if (result.ok) {
+        toast.show(t("bridgeTestSuccess"), { variant: "success" });
+      } else {
+        toast.error(result.statusCode === undefined
+          ? t("bridgeTestFailed")
+          : t("bridgeTestHttpError", { status: result.statusCode }));
+      }
+    } catch {
+      toast.error(t("bridgeTestFailed"));
+    } finally {
+      actionInFlight.current = false;
+      setPending(null);
+    }
+  };
+
+  return (
+    <SettingsSection title={t("bridgeTitle")}>
+      <SettingsCard>
+        <SettingsSwitch
+          label={t("bridgeEnabled")}
+          hint={t("bridgeEnabledHint")}
+          value={current.channelBridgeEnabled}
+          disabled={busy}
+          onValueChange={(value) => update("channelBridgeEnabled", value)}
+        />
+        <SettingsInput
+          label={t("bridgeOutboundUrl")}
+          initialValue={current.channelBridgeOutboundUrl}
+          placeholder="https://example.com/webhook"
+          disabled={busy}
+          onChangeText={(value) => update("channelBridgeOutboundUrl", value)}
+        />
+        <BridgeTokenField
+          label={t("bridgeOutboundToken")}
+          hint={t("bridgeOutboundTokenHint")}
+          value={current.channelBridgeOutboundToken}
+          onChange={(value) => update("channelBridgeOutboundToken", value)}
+          disabled={busy}
+          theme={theme}
+          t={t}
+        />
+        <BridgeTokenField
+          label={t("bridgeInboundToken")}
+          hint={t("bridgeInboundTokenHint")}
+          value={current.channelBridgeInboundToken}
+          onChange={(value) => update("channelBridgeInboundToken", value)}
+          disabled={busy}
+          theme={theme}
+          t={t}
+        />
+        <SettingsInput
+          label={t("bridgeApprovalPublicBaseUrl")}
+          hint={t("bridgeApprovalPublicBaseUrlHint")}
+          initialValue={current.approvalPublicBaseUrl}
+          placeholder="https://approve.example.com"
+          disabled={busy}
+          onChangeText={(value) => update("approvalPublicBaseUrl", value)}
+        />
+        <SettingsSwitch
+          label={t("bridgeQuietHours")}
+          hint={t("bridgeQuietHoursHint")}
+          value={current.channelBridgeQuietHoursEnabled}
+          disabled={busy}
+          onValueChange={(value) => update("channelBridgeQuietHoursEnabled", value)}
+        />
+        <SettingsInput
+          label={t("bridgeQuietStart")}
+          initialValue={current.channelBridgeQuietHoursStart}
+          placeholder="23:30"
+          disabled={busy}
+          onChangeText={(value) => update("channelBridgeQuietHoursStart", value)}
+        />
+        <SettingsInput
+          label={t("bridgeQuietEnd")}
+          initialValue={current.channelBridgeQuietHoursEnd}
+          placeholder="08:00"
+          disabled={busy}
+          onChangeText={(value) => update("channelBridgeQuietHoursEnd", value)}
+        />
+        <SettingsAction
+          label={t("bridgeSave")}
+          actionLabel={t(pending === "save" ? "bridgeSaving" : "bridgeSaveAction")}
+          disabled={busy || !dirty}
+          onPress={() => void save()}
+        />
+        <SettingsAction
+          label={t("bridgeTest")}
+          hint={t("bridgeTestHint")}
+          actionLabel={t(pending === "test" ? "bridgeTesting" : "bridgeTestAction")}
+          disabled={busy || dirty || !outboundUrl}
+          onPress={() => void sendTest()}
+        />
+      </SettingsCard>
+    </SettingsSection>
+  );
 }
 
 export function BotSettingsScreen({ theme }: PluginSurfaceProps) {
@@ -597,6 +879,8 @@ export function BotSettingsScreen({ theme }: PluginSurfaceProps) {
           />
         </SettingsCard>
       </SettingsSection>
+
+      <ChannelBridgeSettings settings={settings} theme={theme} />
 
       {activePicker ? (
         <Modal

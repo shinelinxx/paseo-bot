@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useRef, useSyncExternalStore } from "react";
 import type {
+  BeaconState,
   BotSnapshot,
   BotSummary,
   ChatMessage,
@@ -7,6 +8,9 @@ import type {
   FeedFeedback,
   FeedItem,
   KnownWorkspace,
+  ListChatMessagesOutput,
+  MemoryEdge,
+  MemoryFact,
   RoutingTelemetry,
   TierModels,
 } from "../shared/contracts";
@@ -51,6 +55,7 @@ const EMPTY_SNAPSHOT: BotSnapshot = {
   runningWorkerCount: 0,
   totalSilentChecks: 0,
   triggers: [],
+  sensors: [],
   nativeSchedules: [],
   feed: [],
   approvals: [],
@@ -66,6 +71,9 @@ const EMPTY_SNAPSHOT: BotSnapshot = {
 };
 
 let currentSnapshot: BotSnapshot = EMPTY_SNAPSHOT;
+type SnapshotStatus = "loading" | "retrying" | "ready";
+let snapshotStatus: SnapshotStatus = "loading";
+let historyBeforeId: string | undefined;
 let requestedTab: BotConsoleTab | null = null;
 let requestedInboxFilter: BotInboxFilterMode | null = null;
 let requestedDrawerSection: ManagementDrawerSection | null = null;
@@ -118,13 +126,17 @@ function hydrateLocalMessageImages(messages: ChatMessage[]): ChatMessage[] {
   const next = messages.map((msg) => {
     const cached = localMessageImagePreviews.get(msg.id);
     if (!cached || cached.length === 0) return msg;
-    const alreadyHasPreview = msg.images.some((img) => Boolean(img.previewUri));
-    if (alreadyHasPreview) return msg;
+    let addedPreview = false;
+    const images = msg.images.map((image, index) => {
+      const local = cached[index];
+      if (image.previewUri || !local?.previewUri ||
+        image.mimeType !== local.mimeType || image.name !== local.name) return image;
+      addedPreview = true;
+      return { ...image, previewUri: local.previewUri };
+    });
+    if (!addedPreview) return msg;
     mutated = true;
-    return {
-      ...msg,
-      images: cached,
-    };
+    return { ...msg, images };
   });
   return mutated ? next : messages;
 }
@@ -162,13 +174,19 @@ function mergePendingOptimisticChatMessages(serverMessages: ChatMessage[]): Chat
   if (pendingOptimisticChatMessages.size === 0) return hydrated;
   const now = Date.now();
   const stillPending: ChatMessage[] = [];
+  const matchedIds = new Set<string>();
 
   for (const [optId, entry] of pendingOptimisticChatMessages) {
     const matchedServerMsg = hydrated.find((m) => {
       if (entry.confirmedMessageId && m.id === entry.confirmedMessageId) {
         return true;
       }
-      if (!entry.confirmedMessageId && m.role === "user" && m.text === entry.item.text) {
+      if (!entry.confirmedMessageId && !matchedIds.has(m.id) &&
+        !m.originChannel && m.role === "user" && m.text === entry.item.text &&
+        m.replyToMessageId === entry.item.replyToMessageId &&
+        m.images.length === entry.item.images.length &&
+        m.images.every((image, index) => image.mimeType === entry.item.images[index].mimeType &&
+          image.name === entry.item.images[index].name)) {
         const ts = Date.parse(m.createdAt);
         return Number.isFinite(ts) && ts >= entry.createdAtMs - 10_000;
       }
@@ -177,6 +195,7 @@ function mergePendingOptimisticChatMessages(serverMessages: ChatMessage[]): Chat
 
     const expired = now - entry.createdAtMs > OPTIMISTIC_CHAT_TTL_MS;
     if (matchedServerMsg) {
+      matchedIds.add(matchedServerMsg.id);
       if (entry.item.images.length > 0) {
         rememberLocalMessagePreviews(matchedServerMsg.id, entry.item.images);
       }
@@ -200,12 +219,13 @@ const chatSendListeners = new Set<() => void>();
 const wishDraftListeners = new Set<() => void>();
 const wishDraftImagesListeners = new Set<() => void>();
 
-let cachedSidebarKey = "0:0:0:0";
-let cachedSidebarCounts = {
+const IDLE_BEACON: BeaconState = {
+  status: "idle",
+  summary: "",
   pendingApprovalCount: 0,
+  errorCount: 0,
   unreadCount: 0,
-  runningWorkerCount: 0,
-  globalPaused: false,
+  runningCount: 0,
 };
 
 function shallowEqualPlainObject(
@@ -342,17 +362,21 @@ function reconcileOptionalRecord<T extends Record<string, unknown> | undefined>(
   return shallowEqualPlainObject(prev, next) ? prev : next;
 }
 
-function updateSidebarCacheAndEmit(): void {
-  const nextKey = `${currentSnapshot.pendingApprovalCount}:${currentSnapshot.unreadCount}:${currentSnapshot.runningWorkerCount}:${currentSnapshot.globalPaused ? 1 : 0}`;
-  if (nextKey !== cachedSidebarKey) {
-    cachedSidebarKey = nextKey;
-    cachedSidebarCounts = {
-      pendingApprovalCount: currentSnapshot.pendingApprovalCount,
-      unreadCount: currentSnapshot.unreadCount,
-      runningWorkerCount: currentSnapshot.runningWorkerCount,
-      globalPaused: currentSnapshot.globalPaused,
-    };
+function reconcileBeacon(
+  previous: BeaconState | undefined,
+  next: BeaconState | undefined,
+): BeaconState | undefined {
+  if (previous && next &&
+    previous.status === next.status && previous.summary === next.summary &&
+    previous.pendingApprovalCount === next.pendingApprovalCount &&
+    previous.errorCount === next.errorCount &&
+    previous.unreadCount === next.unreadCount && previous.runningCount === next.runningCount) {
+    return previous;
   }
+  return next;
+}
+
+function emitBotStore(): void {
   for (const listener of listeners) {
     listener();
   }
@@ -360,11 +384,13 @@ function updateSidebarCacheAndEmit(): void {
 
 export function setLiveBotSummary(summary: BotSummary): void {
   const prev = currentSnapshot;
+  const beacon = reconcileBeacon(prev.beacon, summary.beacon);
   if (
     prev.globalPaused === summary.globalPaused &&
     prev.unreadCount === summary.unreadCount &&
     prev.pendingApprovalCount === summary.pendingApprovalCount &&
-    prev.runningWorkerCount === summary.runningWorkerCount
+    prev.runningWorkerCount === summary.runningWorkerCount &&
+    prev.beacon === beacon
   ) {
     return;
   }
@@ -374,8 +400,9 @@ export function setLiveBotSummary(summary: BotSummary): void {
     unreadCount: summary.unreadCount,
     pendingApprovalCount: summary.pendingApprovalCount,
     runningWorkerCount: summary.runningWorkerCount,
+    beacon,
   };
-  updateSidebarCacheAndEmit();
+  emitBotStore();
 }
 
 let fullSyncActivator: (() => () => void) | null = null;
@@ -393,7 +420,14 @@ export function registerBotFullSync(activator: (() => () => void) | null): void 
   }
 }
 
-export function useFullBotSync(): void {
+const SNAPSHOT_RETRY_DELAY_MS = 1200;
+const SNAPSHOT_MAX_RETRY_DELAY_MS = 8000;
+
+function getSnapshotStatus(): SnapshotStatus {
+  return snapshotStatus;
+}
+
+export function useFullBotSync(loadSnapshot: () => Promise<BotSnapshot>): SnapshotStatus {
   useEffect(() => {
     fullSyncRefs += 1;
     if (fullSyncRefs === 1 && fullSyncActivator && !fullSyncCleanup) {
@@ -408,11 +442,112 @@ export function useFullBotSync(): void {
       }
     };
   }, []);
+
+  const status = useSyncExternalStore(subscribeBotStore, getSnapshotStatus, getSnapshotStatus);
+  const ready = status === "ready";
+  useEffect(() => {
+    if (ready) return;
+    let active = true;
+    let delay = SNAPSHOT_RETRY_DELAY_MS;
+    let timer: ReturnType<typeof setTimeout>;
+    const trySnapshot = async () => {
+      if (!active || snapshotStatus === "ready") return;
+      try {
+        const snapshot = await loadSnapshot();
+        if (active && getSnapshotStatus() !== "ready") setLiveBotSnapshot(snapshot);
+      } catch {
+        if (!active || getSnapshotStatus() === "ready") return;
+        if (snapshotStatus !== "retrying") {
+          snapshotStatus = "retrying";
+          emitBotStore();
+        }
+        // Restore live updates as well as recovering the initial snapshot.
+        if (fullSyncActivator) registerBotFullSync(fullSyncActivator);
+        delay = Math.min(delay * 2, SNAPSHOT_MAX_RETRY_DELAY_MS);
+        timer = setTimeout(trySnapshot, delay);
+      }
+    };
+    timer = setTimeout(trySnapshot, delay);
+    return () => {
+      active = false;
+      clearTimeout(timer);
+    };
+  }, [loadSnapshot, ready]);
+  return status;
+}
+
+function mergeSnapshotMessages(previous: ChatMessage[], next: BotSnapshot): ChatMessage[] {
+  const recent = next.messages ?? [];
+  const liveTail = mergePendingOptimisticChatMessages(recent);
+  if (!next.hasMoreMessages || recent.length === 0) {
+    historyBeforeId = undefined;
+    return liveTail;
+  }
+
+  const recentIds = new Set(recent.map((message) => message.id));
+  // A zero-count snapshot may contain synthetic onboarding messages.
+  const previousServer = currentSnapshot.totalMessageCount === 0
+    ? []
+    : previous.filter((message) => !isOptimisticChatMessage(message));
+  const overlap = previousServer.findIndex((message) => recentIds.has(message.id));
+  const retained = overlap < 0 ? previousServer : previousServer.slice(0, overlap);
+  const total = next.totalMessageCount;
+  const keep = total === undefined ? retained.length : Math.max(0, total - recent.length);
+  const history = retained.slice(Math.max(0, retained.length - keep));
+  const hasGap = overlap < 0 && history.length > 0;
+
+  // If the live window jumped past our newest cached message, page back from
+  // the live window to fill the gap before continuing through older history.
+  if (!currentSnapshot.hasMoreMessages || hasGap) {
+    historyBeforeId = recent[0].id;
+  }
+  if (!hasGap && total !== undefined && history.length + recent.length >= total) {
+    historyBeforeId = undefined;
+  } else if (historyBeforeId && !recentIds.has(historyBeforeId) &&
+    !history.some((message) => message.id === historyBeforeId)) {
+    historyBeforeId = history[0]?.id ?? recent[0].id;
+  }
+  return [...history, ...liveTail];
+}
+
+export function prependChatHistoryPage(beforeId: string, page: ListChatMessagesOutput): void {
+  if (historyBeforeId !== beforeId) return;
+  const messages = currentSnapshot.messages ?? [];
+  const boundary = messages.findIndex((message) => message.id === beforeId);
+  if (boundary < 0) return;
+  const tail = messages.slice(boundary);
+  const existing = new Map(messages.map((message) => [message.id, message]));
+  const used = new Set(tail.map((message) => message.id));
+  const earlier: ChatMessage[] = [];
+  for (const message of page.messages) {
+    if (used.has(message.id)) continue;
+    used.add(message.id);
+    earlier.push(existing.get(message.id) ?? message);
+  }
+  const prefix = messages.slice(0, boundary).filter((message) => !used.has(message.id));
+  historyBeforeId = page.hasMore && page.oldestId !== beforeId ? page.oldestId : undefined;
+  currentSnapshot = {
+    ...currentSnapshot,
+    messages: reconcileById(messages, [...prefix, ...earlier, ...tail]),
+  };
+  emitBotStore();
+}
+
+function getHistoryBeforeId(): string | undefined {
+  return historyBeforeId;
+}
+
+export function useChatHistoryBeforeId(): string | undefined {
+  return useSyncExternalStore(subscribeBotStore, getHistoryBeforeId, getHistoryBeforeId);
 }
 
 export function setLiveBotSnapshot(next: BotSnapshot): void {
   const prev = currentSnapshot;
+  const previousCursor = historyBeforeId;
+  const firstSnapshot = snapshotStatus !== "ready";
+  snapshotStatus = "ready";
   const triggers = reconcileById(prev.triggers, next.triggers);
+  const sensors = reconcileById(prev.sensors ?? [], next.sensors ?? []);
   const nativeSchedules = reconcileById(
     prev.nativeSchedules ?? [],
     next.nativeSchedules ?? [],
@@ -430,7 +565,7 @@ export function setLiveBotSnapshot(next: BotSnapshot): void {
   );
   const messages = reconcileById(
     prev.messages ?? [],
-    mergePendingOptimisticChatMessages(next.messages ?? []),
+    mergeSnapshotMessages(prev.messages ?? [], next),
   );
   const nextButlerName = next.butlerName ?? prev.butlerName ?? "Paseo Bot";
   const nextUserName = next.userName ?? prev.userName ?? "";
@@ -444,6 +579,8 @@ export function setLiveBotSnapshot(next: BotSnapshot): void {
     prev.tierModels as unknown as Record<string, unknown> | undefined,
     next.tierModels as unknown as Record<string, unknown> | undefined,
   ) as unknown as TierModels | undefined;
+
+  const beacon = reconcileBeacon(prev.beacon, next.beacon);
 
   const unchanged =
     prev.chiefAgentId === next.chiefAgentId &&
@@ -461,6 +598,7 @@ export function setLiveBotSnapshot(next: BotSnapshot): void {
     prev.butlerName === nextButlerName &&
     prev.userName === nextUserName &&
     triggers === prev.triggers &&
+    sensors === prev.sensors &&
     nativeSchedules === prev.nativeSchedules &&
     feed === prev.feed &&
     approvals === prev.approvals &&
@@ -469,7 +607,12 @@ export function setLiveBotSnapshot(next: BotSnapshot): void {
     knownWorkspaces === prev.knownWorkspaces &&
     messages === (prev.messages ?? []) &&
     routingTelemetry === prev.routingTelemetry &&
-    tierModels === prev.tierModels;
+    tierModels === prev.tierModels &&
+    beacon === prev.beacon &&
+    prev.hasMoreMessages === next.hasMoreMessages &&
+    prev.totalMessageCount === next.totalMessageCount &&
+    previousCursor === historyBeforeId &&
+    !firstSnapshot;
 
   if (unchanged) return;
 
@@ -478,6 +621,7 @@ export function setLiveBotSnapshot(next: BotSnapshot): void {
     butlerName: nextButlerName,
     userName: nextUserName,
     triggers,
+    sensors,
     nativeSchedules,
     feed,
     approvals,
@@ -487,8 +631,9 @@ export function setLiveBotSnapshot(next: BotSnapshot): void {
     messages,
     routingTelemetry,
     tierModels,
+    beacon,
   };
-  updateSidebarCacheAndEmit();
+  emitBotStore();
 }
 
 export function isFeedItemNeedsAttention(
@@ -584,8 +729,12 @@ export function optimisticAddChatMessage(
     ...prev,
     messages: [...prevMessages, item],
   };
-  updateSidebarCacheAndEmit();
+  emitBotStore();
   return id;
+}
+
+export function isOptimisticChatMessage(message: ChatMessage): boolean {
+  return message.role === "user" && message.id.startsWith("opt_chat_");
 }
 
 export function confirmOptimisticChatMessage(
@@ -609,7 +758,7 @@ export function confirmOptimisticChatMessage(
         ...currentSnapshot,
         messages: filtered,
       });
-      updateSidebarCacheAndEmit();
+      emitBotStore();
       return;
     }
   }
@@ -623,7 +772,7 @@ export function confirmOptimisticChatMessage(
         ...currentSnapshot,
         messages: currMsgs.map((m) => (m.id === optimisticId ? updatedItem : m)),
       };
-      updateSidebarCacheAndEmit();
+      emitBotStore();
     }
   }
 }
@@ -638,7 +787,7 @@ export function rollbackOptimisticChatMessage(optimisticId: string): void {
     ...prev,
     messages: nextMessages,
   });
-  updateSidebarCacheAndEmit();
+  emitBotStore();
 }
 
 export function optimisticMarkMessagesRead(upToMessageId?: string): void {
@@ -668,7 +817,7 @@ export function optimisticMarkMessagesRead(upToMessageId?: string): void {
     messages: changed ? nextMessages : currMsgs,
     feed: nextFeed,
   });
-  updateSidebarCacheAndEmit();
+  emitBotStore();
 }
 
 export function optimisticUpdateButlerProfile(input: {
@@ -688,7 +837,7 @@ export function optimisticUpdateButlerProfile(input: {
     butlerName: nextButler,
     userName: nextUser,
   };
-  updateSidebarCacheAndEmit();
+  emitBotStore();
 }
 
 export function optimisticAddWishFeed(wishText: string, imageCount = 0): string {
@@ -721,7 +870,7 @@ export function optimisticAddWishFeed(wishText: string, imageCount = 0): string 
     ...prev,
     feed: [item, ...prev.feed],
   };
-  updateSidebarCacheAndEmit();
+  emitBotStore();
   return id;
 }
 
@@ -734,7 +883,7 @@ export function confirmOptimisticWishFeed(optimisticId: string, serverFeedId?: s
       pendingOptimisticWishes.delete(optimisticId);
       const nextFeed = currentSnapshot.feed.filter((f) => f.id !== optimisticId);
       currentSnapshot = recomputeDerivedSnapshot({ ...currentSnapshot, feed: nextFeed });
-      updateSidebarCacheAndEmit();
+      emitBotStore();
     }
   }
 }
@@ -745,7 +894,7 @@ export function rollbackOptimisticWishFeed(optimisticId: string): void {
   if (!prev.feed.some((f) => f.id === optimisticId)) return;
   const nextFeed = prev.feed.filter((f) => f.id !== optimisticId);
   currentSnapshot = recomputeDerivedSnapshot({ ...prev, feed: nextFeed });
-  updateSidebarCacheAndEmit();
+  emitBotStore();
 }
 
 export function optimisticExecuteFeedAction(
@@ -780,7 +929,7 @@ export function optimisticExecuteFeedAction(
   });
 
   currentSnapshot = recomputeDerivedSnapshot({ ...prev, feed: nextFeed });
-  updateSidebarCacheAndEmit();
+  emitBotStore();
 
   let rolledBack = false;
   return () => {
@@ -804,7 +953,7 @@ export function optimisticExecuteFeedAction(
       };
     });
     currentSnapshot = recomputeDerivedSnapshot({ ...curr, feed: restoredFeed });
-    updateSidebarCacheAndEmit();
+    emitBotStore();
   };
 }
 
@@ -821,7 +970,7 @@ export function optimisticSnoozeFeed(feedId: string, delayMinutes: number): () =
     f.id === feedId ? { ...f, unread: false, snoozedUntil: nextSnoozedUntil } : f,
   );
   currentSnapshot = recomputeDerivedSnapshot({ ...prev, feed: nextFeed });
-  updateSidebarCacheAndEmit();
+  emitBotStore();
 
   let rolledBack = false;
   return () => {
@@ -835,7 +984,7 @@ export function optimisticSnoozeFeed(feedId: string, delayMinutes: number): () =
         : f,
     );
     currentSnapshot = recomputeDerivedSnapshot({ ...curr, feed: restoredFeed });
-    updateSidebarCacheAndEmit();
+    emitBotStore();
   };
 }
 
@@ -862,7 +1011,7 @@ export function optimisticMarkFeedRead(opts: {
     );
   }
   currentSnapshot = recomputeDerivedSnapshot({ ...prev, feed: nextFeed });
-  updateSidebarCacheAndEmit();
+  emitBotStore();
 }
 
 export function optimisticCurateFeed(
@@ -884,7 +1033,7 @@ export function optimisticCurateFeed(
     feed: nextFeed,
     triggers: nextTriggers,
   });
-  updateSidebarCacheAndEmit();
+  emitBotStore();
 }
 
 export function optimisticToggleTrigger(id: string, enabled: boolean): void {
@@ -893,7 +1042,7 @@ export function optimisticToggleTrigger(id: string, enabled: boolean): void {
     t.id === id ? { ...t, enabled } : t,
   );
   currentSnapshot = { ...prev, triggers: nextTriggers };
-  updateSidebarCacheAndEmit();
+  emitBotStore();
 }
 
 export function optimisticDeleteTrigger(opts: {
@@ -905,7 +1054,7 @@ export function optimisticDeleteTrigger(opts: {
     ? prev.triggers.filter((t) => !(t.kind === "self_wake" && !t.enabled))
     : prev.triggers.filter((t) => t.id !== opts.id);
   currentSnapshot = { ...prev, triggers: nextTriggers };
-  updateSidebarCacheAndEmit();
+  emitBotStore();
 }
 
 export function optimisticManageNativeSchedule(
@@ -923,13 +1072,13 @@ export function optimisticManageNativeSchedule(
             : s,
         );
   currentSnapshot = { ...prev, nativeSchedules: nextSchedules };
-  updateSidebarCacheAndEmit();
+  emitBotStore();
 }
 
 export function optimisticSetGlobalPaused(paused: boolean): void {
   if (currentSnapshot.globalPaused === paused) return;
   currentSnapshot = { ...currentSnapshot, globalPaused: paused };
-  updateSidebarCacheAndEmit();
+  emitBotStore();
 }
 
 export function optimisticDismissSuggestion(suggestionId: string): void {
@@ -938,7 +1087,7 @@ export function optimisticDismissSuggestion(suggestionId: string): void {
     ...prev,
     routineSuggestions: prev.routineSuggestions.filter((s) => s.id !== suggestionId),
   };
-  updateSidebarCacheAndEmit();
+  emitBotStore();
 }
 
 export function optimisticRemoveWorker(opts: {
@@ -950,7 +1099,7 @@ export function optimisticRemoveWorker(opts: {
     ? prev.workers.filter((w) => w.status === "running" || w.status === "permission")
     : prev.workers.filter((w) => w.id !== opts.workerId);
   currentSnapshot = recomputeDerivedSnapshot({ ...prev, workers: nextWorkers });
-  updateSidebarCacheAndEmit();
+  emitBotStore();
 }
 
 export function optimisticResolveApproval(
@@ -989,7 +1138,7 @@ export function optimisticResolveApproval(
     feed: nextFeed,
     messages: nextMessages,
   });
-  updateSidebarCacheAndEmit();
+  emitBotStore();
 }
 
 export function getLiveBotSnapshot(): BotSnapshot {
@@ -1070,20 +1219,15 @@ export function useBotSelector<T>(selector: (snap: BotSnapshot) => T): T {
   return useSyncExternalStore(subscribeBotStore, getSelection, getSelection);
 }
 
-function getSidebarCountsSnapshot() {
-  return cachedSidebarCounts;
+function getSidebarBeaconSnapshot(): BeaconState {
+  return currentSnapshot.beacon ?? IDLE_BEACON;
 }
 
-export function useBotSidebarCounts(): {
-  pendingApprovalCount: number;
-  unreadCount: number;
-  runningWorkerCount: number;
-  globalPaused: boolean;
-} {
+export function useBotSidebarBeacon(): BeaconState {
   return useSyncExternalStore(
     subscribeBotStore,
-    getSidebarCountsSnapshot,
-    getSidebarCountsSnapshot,
+    getSidebarBeaconSnapshot,
+    getSidebarBeaconSnapshot,
   );
 }
 
@@ -1258,6 +1402,69 @@ export function useWishDraftImages(): DraftImageAttachment[] {
   );
 }
 
+export interface MemoryFactsCache {
+  facts: MemoryFact[];
+  edges: MemoryEdge[];
+  loaded: boolean;
+}
+
+const EMPTY_MEMORY_FACTS_CACHE: MemoryFactsCache = {
+  facts: [],
+  edges: [],
+  loaded: false,
+};
+
+let memoryFactsCache: MemoryFactsCache = EMPTY_MEMORY_FACTS_CACHE;
+const memoryFactsListeners = new Set<() => void>();
+
+function emitMemoryFacts(): void {
+  for (const listener of memoryFactsListeners) {
+    listener();
+  }
+}
+
+export function getMemoryFactsCache(): MemoryFactsCache {
+  return memoryFactsCache;
+}
+
+export function setMemoryFactsCache(
+  facts: MemoryFact[],
+  edges: MemoryEdge[],
+): void {
+  memoryFactsCache = {
+    facts: reconcileById(memoryFactsCache.facts, facts),
+    edges: reconcileById(memoryFactsCache.edges, edges),
+    loaded: true,
+  };
+  emitMemoryFacts();
+}
+
+export function removeMemoryFactFromCache(id: string): void {
+  if (!memoryFactsCache.loaded) return;
+  const nextFacts = memoryFactsCache.facts.filter((f) => f.id !== id);
+  if (nextFacts.length === memoryFactsCache.facts.length) return;
+  memoryFactsCache = {
+    ...memoryFactsCache,
+    facts: nextFacts,
+  };
+  emitMemoryFacts();
+}
+
+function subscribeMemoryFacts(listener: () => void): () => void {
+  memoryFactsListeners.add(listener);
+  return () => {
+    memoryFactsListeners.delete(listener);
+  };
+}
+
+export function useMemoryFactsCache(): MemoryFactsCache {
+  return useSyncExternalStore(
+    subscribeMemoryFacts,
+    getMemoryFactsCache,
+    getMemoryFactsCache,
+  );
+}
+
 export function clearBotStore(): void {
   if (fullSyncCleanup) {
     fullSyncCleanup();
@@ -1266,6 +1473,8 @@ export function clearBotStore(): void {
   fullSyncActivator = null;
   fullSyncRefs = 0;
   currentSnapshot = EMPTY_SNAPSHOT;
+  snapshotStatus = "loading";
+  historyBeforeId = undefined;
   requestedTab = null;
   requestedInboxFilter = null;
   requestedDrawerSection = null;
@@ -1274,22 +1483,17 @@ export function clearBotStore(): void {
   pendingChatSends = 0;
   wishDraftText = "";
   wishDraftImages = [];
+  memoryFactsCache = EMPTY_MEMORY_FACTS_CACHE;
   optimisticWishSeq = 0;
   optimisticChatSeq = 0;
   pendingOptimisticWishes.clear();
   pendingOptimisticChatMessages.clear();
   localMessageImagePreviews.clear();
-  cachedSidebarKey = "0:0:0:0";
-  cachedSidebarCounts = {
-    pendingApprovalCount: 0,
-    unreadCount: 0,
-    runningWorkerCount: 0,
-    globalPaused: false,
-  };
   listeners.clear();
   providerListeners.clear();
   deepThinkListeners.clear();
   chatSendListeners.clear();
   wishDraftListeners.clear();
   wishDraftImagesListeners.clear();
+  memoryFactsListeners.clear();
 }

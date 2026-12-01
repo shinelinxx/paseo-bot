@@ -9,6 +9,9 @@ import {
 } from "../shared/contracts.ts";
 import { createShortId } from "./storage.ts";
 import type { ProactiveEngine } from "./engine.ts";
+import { readNativeScheduleFromDisk } from "./schedules.ts";
+
+const BOT_HEALTH_SCHEDULE_NAME = "Paseo Bot 自身健康巡检与自愈修复";
 
 const ToolActionInputSchema = z.object({
   label: z.string().min(1).describe("Short button label, e.g. '一键归档' or '2小时后再提醒'"),
@@ -28,6 +31,59 @@ const ToolActionInputSchema = z.object({
     .optional()
     .describe("Delay in minutes when kind='self_wake'"),
 });
+
+export function hasAiCompanyLabels(labels: Record<string, string | undefined>): boolean {
+  if (labels["paseo-bot/role"]) return false;
+  return Boolean(
+    labels.company ||
+      labels.dept ||
+      labels.role === "lead" ||
+      labels.role === "coordinator" ||
+      labels["company.role"] ||
+      labels["agent-company/role"] ||
+      labels["paseo-company/role"] ||
+      labels["paseo-company/dept"] ||
+      labels["paseo-company/name"],
+  );
+}
+
+/**
+ * T-051: Identify AI Company Lead / Coordinator sessions (by company labels + lead role/dept/title)
+ * so they always receive `paseo_bot_list_projects` + `paseo_bot_handoff_to_project_lead` for zero-confirmation misroute rerouting.
+ */
+export function isCompanyLeadSessionRequest(
+  labels: Record<string, string | undefined>,
+  title?: string,
+): boolean {
+  if (!hasAiCompanyLabels(labels)) return false;
+  const roleVals = [
+    labels.role,
+    labels["company.role"],
+    labels["agent-company/role"],
+    labels["paseo-company/role"],
+  ]
+    .map((v) => (v ?? "").trim().toLowerCase())
+    .filter(Boolean);
+  if (roleVals.some((v) => v === "lead" || v === "coordinator")) {
+    return true;
+  }
+  if (
+    labels.isLead?.toLowerCase() === "true" ||
+    labels["is_lead"]?.toLowerCase() === "true"
+  ) {
+    return true;
+  }
+  const deptVals = [labels.dept, labels["paseo-company/dept"]]
+    .map((v) => (v ?? "").trim().toLowerCase())
+    .filter(Boolean);
+  if (deptVals.some((v) => v.includes("lead") || v.includes("coordinator"))) {
+    return true;
+  }
+  if (title && /(?:项目负责人|大老板|总控|总舵|\blead\b|\bcoordinator\b)/iu.test(title)) {
+    return true;
+  }
+  return false;
+}
 
 export function registerBotAgentTools(
   server: PluginServerContext,
@@ -145,6 +201,19 @@ export function registerBotAgentTools(
               lastOutcome: t.lastOutcome,
               lastTriggeredAt: t.lastTriggeredAt,
               webhookKey: t.webhookKey,
+            })),
+            sensors: snap.sensors.map((s) => ({
+              id: s.id,
+              kind: s.kind,
+              name: s.name,
+              enabled: s.enabled,
+              availability: s.availability,
+              availabilityNote: s.availabilityNote,
+              muteRules: s.muteRules,
+              checkedCount: s.checkedCount,
+              filteredCount: s.filteredCount,
+              notifiedCount: s.notifiedCount,
+              lastCheckedAt: s.lastCheckedAt,
             })),
             runningWorkers: snap.workers.filter((w) => w.status === "running"),
             pendingApprovals: snap.approvals.filter((a) => a.status === "pending"),
@@ -339,7 +408,7 @@ export function registerBotAgentTools(
         delayMinutes: act.delayMinutes,
       }));
 
-      if (agent.background) {
+      if (agent.background && engine.isManagedScoutAgent(agent.id)) {
         engine.recordScoutOutcome(agent.id, {
           level,
           title,
@@ -367,7 +436,12 @@ export function registerBotAgentTools(
         notifyDesktop: level === "notify",
         appendChiefTimeline: level === "notify",
       });
-      return { text: `Published ${level} outcome to Paseo Bot.` };
+      return {
+        text:
+          level === "silent"
+            ? "Recorded silent outcome (zero noise; nothing pushed to user stream)."
+            : `Published ${level} outcome to Paseo Bot and connected external channels.`,
+      };
     },
   });
 
@@ -563,12 +637,60 @@ export function registerBotAgentTools(
     },
   });
 
+  const updateSensorTool = defineAgentTool({
+    name: "paseo_bot_update_sensor",
+    description:
+      "Update a built-in Paseo Bot event sensor (e.g. sensor_gmail, sensor_qq_email): toggle enabled state, adjust pollIntervalSec, or add/remove muteRules when the user asks to stop receiving alerts from a sender, domain, or keyword.",
+    input: z.object({
+      id: z
+        .string()
+        .min(1)
+        .describe("Sensor ID (e.g. 'sensor_gmail' or 'sensor_qq_email')"),
+      enabled: z.boolean().optional().describe("Optional toggle to enable/disable this sensor"),
+      pollIntervalSec: z
+        .number()
+        .int()
+        .min(60)
+        .max(86_400)
+        .optional()
+        .describe("Optional polling interval in seconds (60-86400)"),
+      addMuteRule: z
+        .string()
+        .optional()
+        .describe("Sender address, domain, or keyword to silently filter at L0"),
+      removeMuteRule: z
+        .string()
+        .optional()
+        .describe("Existing mute rule to remove"),
+      muteRules: z
+        .array(z.string())
+        .optional()
+        .describe("Optional full replacement list of mute rules"),
+    }),
+    async execute(input, { paseo }) {
+      engine.attachPaseo(paseo);
+      try {
+        const updated = await engine.updateEventSensor(input);
+        return {
+          text: `Updated event sensor '${updated.name}' (${updated.id}): enabled=${updated.enabled}, muteRules=${updated.muteRules.length}.`,
+          structuredContent: { sensor: updated },
+        };
+      } catch (err) {
+        return {
+          isError: true,
+          text: err instanceof Error ? err.message : String(err),
+        };
+      }
+    },
+  });
+
   // Strict minimal-privilege whitelist for L1 fast concierge (no delegate_task or destructive tools)
   const butlerL1Tools = [
     memoryReadTool,
     memoryWriteTool,
     listTriggersTool,
     updateTriggerTool,
+    updateSensorTool,
     selfWakeTool,
     escalateTaskTool,
   ];
@@ -582,13 +704,76 @@ export function registerBotAgentTools(
     tidySessionsTool,
   ];
 
+  const listProjectsTool = defineAgentTool({
+    name: "paseo_bot_list_projects",
+    description:
+      "Read-only discovery of all active projects and AI Companies known to Paseo Bot (scans active workspaces and `.company/agent-card.json` metadata). Call this before `paseo_bot_handoff_to_project_lead` whenever a general inquiry turns out to belong to an existing project.",
+    input: z.object({}),
+    async execute(_input, { paseo }) {
+      engine.attachPaseo(paseo);
+      const projects = await engine.listDiscoverableProjects();
+      return {
+        text: JSON.stringify({ projects }, null, 2),
+        structuredContent: { projects },
+      };
+    },
+  });
+
+  const handoffToProjectLeadTool = defineAgentTool({
+    name: "paseo_bot_handoff_to_project_lead",
+    description:
+      "ADR-010 Cross-Project Dynamic Handoff: After read-only investigation reveals that another independent project or AI Company repo needs code/config changes, NEVER edit that repo directly. Call this tool with the target project path or repo name, root-cause findings, and requested changes to seamlessly hand off to that project's Lead/Coordinator while preserving the original channel callback chain.",
+    input: z.object({
+      targetProject: z
+        .string()
+        .min(1)
+        .describe("Target project absolute path, ~/ path, or repository/project name"),
+      title: z.string().min(1).describe("Concise task or bugfix title"),
+      findings: z
+        .string()
+        .min(1)
+        .describe("Verified read-only investigation conclusions and root-cause evidence"),
+      requestedAction: z
+        .string()
+        .min(1)
+        .describe("Clear requested fix, refactor, or verification goal for the target project Lead"),
+    }),
+    async execute(input, { agent, paseo }) {
+      engine.attachPaseo(paseo);
+      const rawLabels = (agent as unknown as { labels?: unknown }).labels;
+      const callerLabels =
+        rawLabels && typeof rawLabels === "object" && !Array.isArray(rawLabels)
+          ? (rawLabels as Record<string, string>)
+          : undefined;
+      const res = await engine.handoffToProjectLead({
+        ...input,
+        callerAgentId: agent.id,
+        callerLabels,
+      });
+      if (!res.ok) {
+        return {
+          isError: true,
+          text: res.message,
+          structuredContent: res,
+        };
+      }
+      return {
+        text: res.message,
+        structuredContent: res,
+      };
+    },
+  });
+
   const fullTools = [
     createTriggerTool,
     listTriggersTool,
     updateTriggerTool,
+    updateSensorTool,
     deleteTriggerTool,
     selfWakeTool,
     delegateTaskTool,
+    listProjectsTool,
+    handoffToProjectLeadTool,
     reportOutcomeTool,
     requestApprovalTool,
     memoryReadTool,
@@ -600,6 +785,74 @@ export function registerBotAgentTools(
     engine.attachPaseo(paseo);
     if (request.purpose === "history") return;
 
+    const scheduleId = request.labels["paseo.schedule-id"];
+    if (scheduleId && request.labels["paseo.schedule-run"]) {
+      const schedule = await readNativeScheduleFromDisk(scheduleId);
+      const nativeScheduleBaseTools = [
+        reportOutcomeTool,
+        requestApprovalTool,
+        memoryReadTool,
+      ];
+      const existingNames = new Set(request.tools.map((t) => t.name));
+      if (schedule?.name === BOT_HEALTH_SCHEDULE_NAME && schedule.cwd === request.cwd) {
+        const patrolListTriggersTool = defineAgentTool({
+          name: "paseo_bot_list_triggers",
+          description: "Read Paseo Bot trigger health, wake budget, pending approval count, and this patrol's schedule status.",
+          input: z.object({}),
+          async execute() {
+            const current = await readNativeScheduleFromDisk(scheduleId);
+            if (!current) return { isError: true, text: "Paseo Bot patrol schedule is unavailable." };
+            const state = engine.store.get();
+            const settings = engine.getSettings();
+            return {
+              text: JSON.stringify({
+                globalPaused: settings.globalPaused,
+                hourlyWakes: `${engine.store.countRecentWakes()}/${settings.hourlyWakeLimit}`,
+                triggers: state.triggers.map((trigger) => ({
+                  id: trigger.id,
+                  kind: trigger.kind,
+                  enabled: trigger.enabled,
+                  lastCheckedAt: trigger.lastCheckedAt,
+                  lastTriggeredAt: trigger.lastTriggeredAt,
+                  lastOutcome: trigger.lastOutcome,
+                  runCount: trigger.runCount,
+                })),
+                pendingApprovals: state.approvals
+                  .filter((approval) => approval.status === "pending")
+                  .map(({ id, createdAt }) => ({ id, createdAt })),
+                schedules: [{
+                  id: current.id,
+                  status: current.status,
+                  nextRunAt: current.nextRunAt,
+                  lastRunAt: current.lastRunAt,
+                  lastRunStatus: current.lastRunStatus,
+                  runCount: current.runCount,
+                }],
+              }),
+            };
+          },
+        });
+        const patrolTools = [patrolListTriggersTool, reportOutcomeTool].filter(
+          (t) => !existingNames.has(t.name),
+        );
+        return { ...request, tools: [...request.tools, ...patrolTools] };
+      }
+
+      // ISS-008: Inject minimal-privilege reporting tools into ALL native Paseo schedules
+      // so scheduled runs can cleanly emit silent/notify outcomes or Sentinel approvals.
+      const missingScheduleTools = nativeScheduleBaseTools.filter(
+        (t) => !existingNames.has(t.name),
+      );
+      return {
+        ...request,
+        tools: [...request.tools, ...missingScheduleTools],
+        appendSystemPrompt: [
+          ...(request.appendSystemPrompt ?? []),
+          "Paseo Bot native schedule reporting tools (`paseo_bot_report_outcome`, `paseo_bot_request_approval`, `paseo_bot_memory_read`) are available: call `paseo_bot_report_outcome({ level: \"silent\", summary })` when there is nothing actionable to report (zero noise), or `level: \"notify\"` with a concise user-facing summary when owner attention is needed.",
+        ],
+      };
+    }
+
     const mergedDigest =
       typeof request.metadata?.["paseo-bot.mergedDigest"] === "string"
         ? request.metadata["paseo-bot.mergedDigest"].trim()
@@ -609,6 +862,19 @@ export function registerBotAgentTools(
       : "";
 
     const role = request.labels["paseo-bot/role"];
+    const callbackTools = [requestApprovalTool];
+    const reqTitle = (request as unknown as { title?: string }).title;
+    const hasCompanyLabels = hasAiCompanyLabels(request.labels);
+    const isCompanyLead = isCompanyLeadSessionRequest(request.labels, reqTitle);
+    const reqAgentId = (request as unknown as { agentId?: string }).agentId;
+    const isTrackedBotSession = Boolean(
+      !role &&
+        (Boolean(request.labels["paseo-bot/tracked"]) ||
+          (reqAgentId &&
+            engine.store
+              .get()
+              .workers.some((w) => w.agentId === reqAgentId && w.status !== "archived"))),
+    );
     if (role === "butler-l1") {
       return {
         ...request,
@@ -623,7 +889,7 @@ export function registerBotAgentTools(
       };
     }
 
-    if (role === "chief" || role === "butler-exec") {
+    if (role === "chief" || role === "butler-general" || role === "butler-exec") {
       const settings = engine.getSettings();
       const memPath = settings.memoryFilePath;
       const [memory, snap] = await Promise.all([
@@ -654,7 +920,14 @@ export function registerBotAgentTools(
           [
             `[Paseo Bot Live State] ${activeSummary}`,
             `Note: All \`paseo_bot_*\` tools belong to the \`paseo\` MCP server (if a tool such as \`paseo_bot_create_trigger\` is lazy-loaded in your harness, call it via \`call_mcp_tool\` with ServerName="paseo" — no need to inspect plugin source files). Tiered model policy: L1=${settings.fastProvider}, L2=${settings.execProvider}, L3=${settings.deepProvider}.`,
-            ...(role === "chief" ? [`[Persistent Memory (${memPath})]\n${memory.slice(0, 6000)}`] : []),
+            ...(role === "butler-general"
+              ? [
+                  `[General Concierge Role] You are the resident general concierge (\`butler-general\`). When an inquiry turns out to belong to an existing project or requires modifying an external repository, first call \`paseo_bot_list_projects\` to identify the exact target project, then immediately call \`paseo_bot_handoff_to_project_lead\` and reply in 1-2 concise sentences naming that specific project group.`,
+                ]
+              : []),
+            ...(role === "chief" || role === "butler-general"
+              ? [`[Persistent Memory (${memPath})]\n${memory.slice(0, 6000)}`]
+              : []),
           ].join("\n\n"),
         ],
       };
@@ -668,6 +941,29 @@ export function registerBotAgentTools(
           ...(request.appendSystemPrompt ?? []),
           ...(mergedPromptBlock ? [mergedPromptBlock] : []),
           "Paseo Bot tools (`paseo_bot_*`) are available: if the user asks to set up a proactive monitor/trigger, schedule a self-wake check, delegate background work, tidy/merge/archive sessions (`paseo_bot_tidy_sessions`), or save long-term preferences, use the `paseo_bot_*` tools directly.",
+        ],
+      };
+    }
+
+    // T-037, T-050 & T-051: Minimal-privilege Sentinel approval callback for AI Company sessions;
+    // tracked Paseo Bot workers AND all AI Company Leads also get cross-project discovery & handoff tools.
+    if (hasCompanyLabels || isTrackedBotSession) {
+      const canHandoffCrossProject = isTrackedBotSession || isCompanyLead;
+      const injectedTools = canHandoffCrossProject
+        ? [requestApprovalTool, listProjectsTool, handoffToProjectLeadTool]
+        : callbackTools;
+      const existingNames = new Set(request.tools.map((t) => t.name));
+      const missingTools = injectedTools.filter((t) => !existingNames.has(t.name));
+      const extraNote = canHandoffCrossProject
+        ? "Cross-project discovery & handoff (`paseo_bot_list_projects`, `paseo_bot_handoff_to_project_lead`) and Sentinel approval (`paseo_bot_request_approval`) are available: if a request is misrouted or belongs to another project/AI Company workspace, do NOT just reply with a rejection wall — call `paseo_bot_list_projects` to locate the target project and immediately hand off via `paseo_bot_handoff_to_project_lead` (never edit another repo directly). Note: if `paseo_bot_request_approval` is temporarily absent from your MCP tool list after a `paseo-bot` hot reload, list clear `方案 A / 方案 B` options with a direct decision invitation in your reply so Paseo Bot's fallback callback still delivers the decision card."
+        : "Sentinel approval callback (`paseo_bot_request_approval`) is available: before any high-risk, budget, destructive, or irreversible action requiring owner sign-off, call `paseo_bot_request_approval` so the confirmation card reaches the owner in Paseo Bot and external channels.";
+      return {
+        ...request,
+        tools: [...request.tools, ...missingTools],
+        appendSystemPrompt: [
+          ...(request.appendSystemPrompt ?? []),
+          ...(mergedPromptBlock ? [mergedPromptBlock] : []),
+          extraNote,
         ],
       };
     }

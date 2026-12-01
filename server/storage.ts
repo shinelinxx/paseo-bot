@@ -1,12 +1,17 @@
+import { execFile } from "node:child_process";
 import crypto from "node:crypto";
 import fs from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
+import { promisify } from "node:util";
+
+const execFileAsync = promisify(execFile);
 import type {
   ApprovalItem,
   ChatMessage,
   ChatMessageImage,
   DelegatedWorker,
+  EventSensorState,
   FeedItem,
   RoutingTelemetry,
   TriggerSpec,
@@ -17,17 +22,24 @@ import {
   isPlaceholderWorkerReply,
   projectLegacyFeedToMessages,
 } from "./router.ts";
+import {
+  createDefaultEventSensors,
+  normalizeEventSensorState,
+  reconcileEventSensorsWithDefaults,
+} from "./sensors.ts";
 
 export interface PersistedBotState {
   chiefAgentId: string | null;
   chiefWorkspaceId: string | null;
   l1AgentId: string | null;
+  generalAgentId: string | null;
   butlerNameOverride: string | null;
   userNameOverride: string | null;
   runtimePaused: boolean | null;
   wakeTimestamps: number[];
   dismissedSuggestionIds: string[];
   triggers: TriggerSpec[];
+  sensors: EventSensorState[];
   feed: FeedItem[];
   messages: ChatMessage[];
   routingTelemetry: RoutingTelemetry;
@@ -47,12 +59,14 @@ const DEFAULT_PERSISTED_STATE: PersistedBotState = {
   chiefAgentId: null,
   chiefWorkspaceId: null,
   l1AgentId: null,
+  generalAgentId: null,
   butlerNameOverride: null,
   userNameOverride: null,
   runtimePaused: null,
   wakeTimestamps: [],
   dismissedSuggestionIds: [],
   triggers: [],
+  sensors: createDefaultEventSensors(),
   feed: [],
   messages: [],
   routingTelemetry: { ...DEFAULT_ROUTING_TELEMETRY },
@@ -149,18 +163,88 @@ function normalizeFeedItem(raw: FeedItem): FeedItem {
 }
 
 const MAX_SAFE_PREVIEW_URI_CHARS = 512;
+export const MAX_CONTROLLED_THUMBNAIL_DATA_URI_CHARS = 24_576;
+
+const CONTROLLED_DATA_IMAGE_URI_RE = /^data:image\/(?:jpeg|jpg|png|webp|gif);base64,[A-Za-z0-9+/=\s]+$/i;
+
+const SYNTHETIC_DIRTY_AGENT_ID_RE =
+  /^(?:lead-\d+|sub-lead(?:-\d+)?|hub-lead(?:-\d+)?|mock[-_][a-z0-9_-]+|fake[-_][a-z0-9_-]+|test[-_]agent(?:[-_][a-z0-9_-]+)?|dummy[-_][a-z0-9_-]+)$/i;
+
+const ORPHAN_DONE_ACK_PRUNE_AGE_MS = 5 * 60_000;
+
+/**
+ * Create a bounded JPEG thumbnail data URI (<= 24 KiB) for persisted chat history previews
+ * without bloating state.json. Uses macOS `/usr/bin/sips` when available; falls back safely
+ * to keeping already-small images (<= 16 KiB) or omitting oversized raw payloads.
+ */
+export async function createControlledImageThumbnail(
+  rawBase64: string,
+  mimeType: string,
+): Promise<string | undefined> {
+  const cleanB64 = (rawBase64 ?? "")
+    .replace(/^data:image\/[a-zA-Z0-9.+-]+;base64,/i, "")
+    .replace(/\s+/g, "")
+    .trim();
+  if (!cleanB64) return undefined;
+
+  const normalizedMime = (mimeType || "image/jpeg").trim().toLowerCase();
+  const directUri = `data:${normalizedMime};base64,${cleanB64}`;
+  if (directUri.length <= 16_384 && CONTROLLED_DATA_IMAGE_URI_RE.test(directUri)) {
+    return directUri;
+  }
+
+  // Attempt native macOS sips downscale to 240px JPEG q=55 in a temp file
+  let tmpDir: string | null = null;
+  try {
+    const buf = Buffer.from(cleanB64, "base64");
+    if (buf.length === 0) return undefined;
+    tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), "paseo-bot-thumb-"));
+    const ext = normalizedMime.split("/")[1]?.replace(/[^a-z0-9]/g, "") || "img";
+    const srcPath = path.join(tmpDir, `src.${ext}`);
+    const outPath = path.join(tmpDir, "thumb.jpg");
+    await fs.writeFile(srcPath, buf);
+    await execFileAsync(
+      "/usr/bin/sips",
+      ["-Z", "240", "-s", "format", "jpeg", "-s", "formatOptions", "55", srcPath, "--out", outPath],
+      { timeout: 4_000 },
+    );
+    const thumbBuf = await fs.readFile(outPath);
+    if (thumbBuf.length > 0) {
+      const thumbUri = `data:image/jpeg;base64,${thumbBuf.toString("base64")}`;
+      if (thumbUri.length <= MAX_CONTROLLED_THUMBNAIL_DATA_URI_CHARS) {
+        return thumbUri;
+      }
+    }
+  } catch {
+    // sips unavailable or non-image test bytes — fail safely without persisting bloated base64
+  } finally {
+    if (tmpDir) {
+      void fs.rm(tmpDir, { recursive: true, force: true }).catch(() => undefined);
+    }
+  }
+
+  return undefined;
+}
 
 export function sanitizeChatMessageForStorage(raw: ChatMessage): ChatMessage {
   const rawImages = Array.isArray(raw.images) ? raw.images : [];
   const safeImages: ChatMessageImage[] = rawImages
     .filter((img) => img && typeof img.mimeType === "string" && img.mimeType.length > 0)
     .map((img) => {
-      const cleanPreview =
-        typeof img.previewUri === "string" &&
-        !img.previewUri.startsWith("data:") &&
-        img.previewUri.length <= MAX_SAFE_PREVIEW_URI_CHARS
-          ? img.previewUri
-          : undefined;
+      const uri = typeof img.previewUri === "string" ? img.previewUri.trim() : "";
+      let cleanPreview: string | undefined;
+      if (uri) {
+        if (uri.startsWith("data:")) {
+          if (
+            uri.length <= MAX_CONTROLLED_THUMBNAIL_DATA_URI_CHARS &&
+            CONTROLLED_DATA_IMAGE_URI_RE.test(uri)
+          ) {
+            cleanPreview = uri;
+          }
+        } else if (uri.length <= MAX_SAFE_PREVIEW_URI_CHARS) {
+          cleanPreview = uri;
+        }
+      }
       return {
         mimeType: img.mimeType,
         ...(typeof img.name === "string" && img.name.trim() ? { name: img.name.trim() } : {}),
@@ -276,11 +360,59 @@ export class BotStateStore {
             ? projectLegacyFeedToMessages(loadedFeed, 20)
             : [];
 
+      const rawApprovals = Array.isArray(parsed.approvals) ? parsed.approvals.slice(0, 100) : [];
+      const removedSyntheticApprovalIds = new Set<string>();
+      const cleanedApprovals = rawApprovals.filter((a) => {
+        const src = typeof a?.sourceAgentId === "string" ? a.sourceAgentId.trim() : "";
+        if (src && SYNTHETIC_DIRTY_AGENT_ID_RE.test(src)) {
+          if (typeof a?.id === "string" && a.id) removedSyntheticApprovalIds.add(a.id);
+          return false;
+        }
+        return true;
+      });
+
+      const nowMs = Date.now();
+      const cleanedMessages = migratedMessages.filter((m) => {
+        const aid = typeof m.agentId === "string" ? m.agentId.trim() : "";
+        if (
+          m.kind === "approval" &&
+          ((aid && SYNTHETIC_DIRTY_AGENT_ID_RE.test(aid)) ||
+            (m.approvalId && removedSyntheticApprovalIds.has(m.approvalId)))
+        ) {
+          return false;
+        }
+        if (m.kind === "ack" && m.status === "done") {
+          const ts = Date.parse(m.createdAt);
+          if (!Number.isFinite(ts) || nowMs - ts > ORPHAN_DONE_ACK_PRUNE_AGE_MS) {
+            return false;
+          }
+        }
+        return true;
+      });
+
+      const cleanedFeed = loadedFeed.filter((f) => {
+        const aid = typeof f.agentId === "string" ? f.agentId.trim() : "";
+        if (
+          (aid && SYNTHETIC_DIRTY_AGENT_ID_RE.test(aid)) ||
+          (f.approvalId && removedSyntheticApprovalIds.has(f.approvalId))
+        ) {
+          return false;
+        }
+        return true;
+      });
+
+      const prunedDirtyState =
+        cleanedApprovals.length !== rawApprovals.length ||
+        cleanedMessages.length !== migratedMessages.length ||
+        cleanedFeed.length !== loadedFeed.length;
+
       this.state = {
         chiefAgentId: typeof parsed.chiefAgentId === "string" ? parsed.chiefAgentId : null,
         chiefWorkspaceId:
           typeof parsed.chiefWorkspaceId === "string" ? parsed.chiefWorkspaceId : null,
         l1AgentId: typeof parsed.l1AgentId === "string" ? parsed.l1AgentId : null,
+        generalAgentId:
+          typeof parsed.generalAgentId === "string" ? parsed.generalAgentId : null,
         butlerNameOverride:
           typeof parsed.butlerNameOverride === "string" && parsed.butlerNameOverride.trim()
             ? parsed.butlerNameOverride.trim()
@@ -298,12 +430,18 @@ export class BotStateStore {
           ? parsed.dismissedSuggestionIds.filter((s): s is string => typeof s === "string")
           : [],
         triggers: Array.isArray(parsed.triggers) ? parsed.triggers.map(normalizeTrigger) : [],
-        feed: loadedFeed,
-        messages: migratedMessages,
+        sensors: reconcileEventSensorsWithDefaults(parsed.sensors),
+        feed: cleanedFeed,
+        messages: cleanedMessages,
         routingTelemetry: normalizeRoutingTelemetry(parsed.routingTelemetry),
-        approvals: Array.isArray(parsed.approvals) ? parsed.approvals.slice(0, 100) : [],
+        approvals: cleanedApprovals,
         workers: Array.isArray(parsed.workers) ? parsed.workers.slice(0, 100) : [],
       };
+      this.loaded = true;
+      if (prunedDirtyState) {
+        await this.persist().catch(() => undefined);
+      }
+      return this.state;
     } catch {
       this.state = structuredClone(DEFAULT_PERSISTED_STATE);
     }
@@ -335,6 +473,9 @@ export class BotStateStore {
     if (this.state.dismissedSuggestionIds.length > 100) {
       this.state.dismissedSuggestionIds = this.state.dismissedSuggestionIds.slice(-100);
     }
+    this.state.sensors = reconcileEventSensorsWithDefaults(
+      this.state.sensors.map((s) => normalizeEventSensorState(s)),
+    );
     const now = Date.now();
     const cutoff = now - 3600_000;
     if (this.state.wakeTimestamps.length > 0 && this.state.wakeTimestamps[0] <= cutoff) {

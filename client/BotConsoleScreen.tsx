@@ -7,6 +7,7 @@ import {
 import { useToast } from "@getpaseo/plugin/client/ui";
 import { memo, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
+  ActivityIndicator,
   Keyboard,
   Platform,
   Pressable,
@@ -16,6 +17,7 @@ import {
   type KeyboardEvent,
 } from "react-native";
 import {
+  getBotSnapshotRpc,
   listModelsRpc,
   type CatalogProvider,
   type NativeScheduleItem,
@@ -54,6 +56,12 @@ interface MeasurableView {
 }
 
 const styles = StyleSheet.create({
+  initialChatLoad: {
+    flex: 1,
+    alignItems: "center",
+    justifyContent: "center",
+    gap: 8,
+  },
   root: {
     flex: 1,
     position: "relative",
@@ -62,10 +70,10 @@ const styles = StyleSheet.create({
     flexShrink: 0,
     zIndex: 10,
     paddingHorizontal: 16,
-    paddingTop: 8,
-    paddingBottom: 8,
+    paddingVertical: 6,
     borderBottomWidth: StyleSheet.hairlineWidth,
   },
+  headerOuterCompact: { paddingHorizontal: 12, paddingVertical: 4 },
   headerInner: {
     width: "100%",
     maxWidth: 760,
@@ -73,6 +81,7 @@ const styles = StyleSheet.create({
     flexDirection: "row",
     alignItems: "center",
     justifyContent: "space-between",
+    gap: 8,
   },
   circleBtn: {
     width: 38,
@@ -86,31 +95,28 @@ const styles = StyleSheet.create({
     shadowRadius: 8,
     shadowOffset: { width: 0, height: 2 },
     elevation: 2,
+    flexShrink: 0,
   },
+  circleBtnCompact: { width: 34, height: 34 },
   headerSpacer: {
     width: 38,
-    height: 38,
+    flexShrink: 0,
   },
+  headerSpacerCompact: { width: 34 },
   linesBox: { width: 16, height: 12, justifyContent: "center", gap: 4 },
   topBarRow: { flexDirection: "row", alignItems: "center", gap: 2.5 },
   barShort: { width: 8, height: 2, borderRadius: 999 },
   barWide: { width: 13, height: 2, borderRadius: 999 },
   barBottom: { width: 9, height: 2, borderRadius: 999 },
   quietDot: { width: 5.5, height: 5.5, borderRadius: 999 },
-  centerIdentity: { alignItems: "center", marginTop: -2 },
-  namePill: {
-    marginTop: -6,
-    paddingHorizontal: 12,
-    paddingVertical: 2.5,
-    borderRadius: 999,
-    borderWidth: 1,
-    shadowColor: "#000",
-    shadowOpacity: 0.05,
-    shadowRadius: 6,
-    shadowOffset: { width: 0, height: 2 },
-    elevation: 1,
+  centerIdentity: {
+    flexDirection: "row",
+    alignItems: "center",
+    flexShrink: 1,
+    minWidth: 0,
+    gap: 4,
   },
-  namePillText: { fontSize: 12.5, fontWeight: "700" },
+  identityName: { flexShrink: 1, fontSize: 13, fontWeight: "700" },
 });
 
 function mapParamToSection(drawer?: string, tab?: string): ManagementDrawerSection | null {
@@ -126,6 +132,7 @@ function mapParamToSection(drawer?: string, tab?: string): ManagementDrawerSecti
 
 const TopFloatingHeader = memo(function TopFloatingHeader({
   theme,
+  compact,
   butlerName,
   globalPaused,
   pendingApprovalCount,
@@ -137,6 +144,7 @@ const TopFloatingHeader = memo(function TopFloatingHeader({
   onOpenDrawer,
 }: {
   theme: PluginTheme;
+  compact: boolean;
   butlerName: string;
   globalPaused: boolean;
   pendingApprovalCount: number;
@@ -181,6 +189,7 @@ const TopFloatingHeader = memo(function TopFloatingHeader({
     <View
       style={[
         styles.headerOuter,
+        compact && styles.headerOuterCompact,
         {
           backgroundColor: theme.colors.surface0,
           borderBottomColor: theme.colors.border,
@@ -191,8 +200,9 @@ const TopFloatingHeader = memo(function TopFloatingHeader({
         <Pressable
           accessibilityRole="button"
           accessibilityLabel={t("headerOpenDrawerA11y")}
+          hitSlop={5}
           onPress={onOpenDrawer}
-          style={[styles.circleBtn, btnSurface]}
+          style={[styles.circleBtn, compact && styles.circleBtnCompact, btnSurface]}
         >
           <View style={styles.linesBox}>
             {dotColor ? (
@@ -209,18 +219,26 @@ const TopFloatingHeader = memo(function TopFloatingHeader({
 
         <Pressable
           accessibilityRole="button"
+          accessibilityLabel={butlerName}
+          hitSlop={5}
           onPress={handlePressCenter}
           style={styles.centerIdentity}
         >
-          <ButlerAvatar theme={theme} size={42} thinking={thinking} paused={globalPaused} />
-          <View style={[styles.namePill, btnSurface]}>
-            <Text numberOfLines={1} style={[styles.namePillText, { color: theme.colors.foreground }]}>
-              {butlerName}
-            </Text>
-          </View>
+          <ButlerAvatar
+            theme={theme}
+            size={compact ? 24 : 28}
+            thinking={thinking}
+            paused={globalPaused}
+          />
+          <Text numberOfLines={1} style={[styles.identityName, { color: theme.colors.foreground }]}>
+            {butlerName}
+          </Text>
         </Pressable>
 
-        <View pointerEvents="none" style={styles.headerSpacer} />
+        <View
+          pointerEvents="none"
+          style={[styles.headerSpacer, compact && styles.headerSpacerCompact]}
+        />
       </View>
     </View>
   );
@@ -228,7 +246,9 @@ const TopFloatingHeader = memo(function TopFloatingHeader({
 
 export function BotConsoleScreen({ theme, layout, params, navigation }: PluginScreenProps) {
   const { t } = useTranslation(messages);
-  useFullBotSync();
+  const getSnapshot = useRpc(getBotSnapshotRpc);
+  const loadSnapshot = useCallback(() => getSnapshot({}), [getSnapshot]);
+  const snapshotStatus = useFullBotSync(loadSnapshot);
   const settings = useSettings(paseoBotSettings);
   const toast = useToast();
   const listModels = useRpc(listModelsRpc);
@@ -445,6 +465,7 @@ export function BotConsoleScreen({ theme, layout, params, navigation }: PluginSc
     >
       <TopFloatingHeader
         theme={theme}
+        compact={layout.compact || layout.platform !== "web"}
         butlerName={butlerName}
         globalPaused={slice.globalPaused}
         pendingApprovalCount={slice.pendingApprovalCount}
@@ -460,23 +481,33 @@ export function BotConsoleScreen({ theme, layout, params, navigation }: PluginSc
         }}
       />
 
-      <ChatStream
-        theme={theme}
-        compact={layout.compact}
-        keyboardScrollSignal={keyboardScrollSignal}
-        timeLabels={timeLabels}
-        t={t}
-        onOpenAgent={openAgentSession}
-      />
-
-      <ChatComposer
-        theme={theme}
-        butlerName={butlerName}
-        modelProviders={modelCatalog.providers}
-        captureGlobalPaste={!anyOverlayOpen}
-        t={t}
-        onOpenModelPicker={handleOpenModelPicker}
-      />
+      {snapshotStatus === "ready" ? (
+        <>
+          <ChatStream
+            theme={theme}
+            compact={layout.compact}
+            keyboardScrollSignal={keyboardScrollSignal}
+            timeLabels={timeLabels}
+            t={t}
+            onOpenAgent={openAgentSession}
+          />
+          <ChatComposer
+            theme={theme}
+            butlerName={butlerName}
+            modelProviders={modelCatalog.providers}
+            captureGlobalPaste={!anyOverlayOpen}
+            t={t}
+            onOpenModelPicker={handleOpenModelPicker}
+          />
+        </>
+      ) : (
+        <View style={styles.initialChatLoad} accessibilityRole="progressbar" accessibilityLiveRegion="polite">
+          <ActivityIndicator size="small" color={theme.colors.foregroundMuted} />
+          <Text style={{ color: theme.colors.foregroundMuted }}>
+            {t(snapshotStatus === "retrying" ? "streamRetryingSnapshot" : "streamLoadingSnapshot")}
+          </Text>
+        </View>
+      )}
 
       {drawerMounted ? (
         <ManagementDrawer

@@ -1,6 +1,14 @@
 import { useRpc, type PluginScreenProps } from "@getpaseo/plugin/client";
 import { Icon, TextInput, useToast } from "@getpaseo/plugin/client/ui";
-import { memo, useCallback, useEffect, useMemo, useRef, useState } from "react";
+import {
+  memo,
+  useCallback,
+  useEffect,
+  useLayoutEffect,
+  useMemo,
+  useRef,
+  useState,
+} from "react";
 import {
   Image,
   Platform,
@@ -8,6 +16,7 @@ import {
   StyleSheet,
   Text,
   View,
+  type TextInput as NativeTextInput,
   type ViewStyle,
 } from "react-native";
 import {
@@ -37,14 +46,20 @@ import {
   useWishDraftImages,
 } from "./store";
 import {
+  ensureComposerFocusResetStyle,
   isWebImageInputSupported,
   mountWebImagePasteTarget,
   pickWebImages,
+  prepareWebComposerInput,
+  syncWebTextareaHeight,
   type ImageInputErrorReason,
   type PastedImageItem,
 } from "./web";
 
 type PluginTheme = PluginScreenProps["theme"];
+
+const MIN_INPUT_HEIGHT = 34;
+const MAX_INPUT_HEIGHT = 132;
 
 const styles = StyleSheet.create({
   outerWrap: {
@@ -134,7 +149,7 @@ const styles = StyleSheet.create({
     fontWeight: "600",
   },
   capsuleShell: {
-    borderRadius: 26,
+    borderRadius: 24,
     borderWidth: 1,
     paddingHorizontal: 8,
     paddingVertical: 6,
@@ -200,10 +215,16 @@ const styles = StyleSheet.create({
   },
   textInput: {
     flex: 1,
-    fontSize: 14.5,
+    minHeight: MIN_INPUT_HEIGHT,
+    maxHeight: MAX_INPUT_HEIGHT,
+    fontSize: 15,
     lineHeight: 20,
-    paddingVertical: 7,
+    paddingTop: 7,
+    paddingBottom: 7,
     paddingHorizontal: 4,
+    margin: 0,
+    borderWidth: 0,
+    backgroundColor: "transparent",
   },
 });
 
@@ -251,9 +272,35 @@ export const ChatComposer = memo(function ChatComposer({
 
   const [menuOpen, setMenuOpen] = useState(false);
   const [dragging, setDragging] = useState(false);
-  const [inputHeight, setInputHeight] = useState(36);
+  const [isFocused, setIsFocused] = useState(false);
+  const [inputHeight, setInputHeight] = useState(MIN_INPUT_HEIGHT);
   const [tidying, setTidying] = useState(false);
   const capsuleRef = useRef<View>(null);
+  const inputRef = useRef<NativeTextInput>(null);
+  const prevRowWidthRef = useRef<number>(0);
+
+  useEffect(() => {
+    if (Platform.OS !== "web") return;
+    ensureComposerFocusResetStyle();
+    prepareWebComposerInput(inputRef.current, capsuleRef.current);
+  }, []);
+
+  useLayoutEffect(() => {
+    if (Platform.OS !== "web") {
+      if (!draftText) {
+        setInputHeight(MIN_INPUT_HEIGHT);
+      }
+      return;
+    }
+    const nextH = syncWebTextareaHeight(
+      inputRef.current,
+      MIN_INPUT_HEIGHT,
+      MAX_INPUT_HEIGHT,
+      capsuleRef.current,
+      draftText,
+    );
+    setInputHeight((prev) => (prev === nextH ? prev : nextH));
+  }, [draftText]);
 
   const handleImageError = useCallback(
     (reason: ImageInputErrorReason) => {
@@ -303,7 +350,7 @@ export const ChatComposer = memo(function ChatComposer({
       if (!isQuickPrompt) {
         setWishDraft("");
         clearWishDraftImages();
-        setInputHeight(36);
+        setInputHeight(MIN_INPUT_HEIGHT);
       }
 
       const previewImages = imagesSnapshot.map((img) => ({
@@ -598,7 +645,11 @@ export const ChatComposer = memo(function ChatComposer({
           style={[
             styles.capsuleShell,
             {
-              borderColor: dragging ? theme.colors.accent : theme.colors.border,
+              borderColor: dragging
+                ? theme.colors.accent
+                : isFocused
+                  ? theme.colors.foregroundMuted
+                  : theme.colors.border,
               backgroundColor: theme.colors.surface1,
             },
           ]}
@@ -647,7 +698,26 @@ export const ChatComposer = memo(function ChatComposer({
             </View>
           ) : null}
 
-          <View style={styles.inputRow}>
+          <View
+            style={styles.inputRow}
+            onLayout={(e) => {
+              if (Platform.OS !== "web") return;
+              const nextW = Math.round(e.nativeEvent.layout.width);
+              if (nextW > 0 && nextW !== prevRowWidthRef.current) {
+                prevRowWidthRef.current = nextW;
+                if (draftText.length > 0) {
+                  const nextH = syncWebTextareaHeight(
+                    inputRef.current,
+                    MIN_INPUT_HEIGHT,
+                    MAX_INPUT_HEIGHT,
+                    capsuleRef.current,
+                    draftText,
+                  );
+                  setInputHeight((prev) => (prev === nextH ? prev : nextH));
+                }
+              }
+            }}
+          >
             <Pressable
               accessibilityRole="button"
               accessibilityLabel={t("chatComposerPlusA11y")}
@@ -669,30 +739,53 @@ export const ChatComposer = memo(function ChatComposer({
             </Pressable>
 
             <TextInput
+              ref={inputRef}
               value={draftText}
               onChangeText={(txt) => {
                 setWishDraft(txt);
-                if (!txt) setInputHeight(36);
+                if (!txt) {
+                  setInputHeight(MIN_INPUT_HEIGHT);
+                }
               }}
+              onFocus={() => {
+                setIsFocused(true);
+                if (Platform.OS === "web") {
+                  prepareWebComposerInput(inputRef.current, capsuleRef.current);
+                }
+              }}
+              onBlur={() => setIsFocused(false)}
               onKeyPress={(e) => {
                 if (isChatEnterSubmitKey(e)) {
                   void dispatchMessage();
                 }
               }}
-              onContentSizeChange={(e) => {
-                const nextH = e.nativeEvent?.contentSize?.height;
-                if (typeof nextH === "number" && Number.isFinite(nextH)) {
-                  setInputHeight(Math.max(36, Math.min(136, Math.ceil(nextH + 6))));
-                }
-              }}
+              onContentSizeChange={
+                Platform.OS === "web"
+                  ? undefined
+                  : (e) => {
+                      if (!draftText) {
+                        setInputHeight(MIN_INPUT_HEIGHT);
+                        return;
+                      }
+                      const nextH = e.nativeEvent?.contentSize?.height;
+                      if (typeof nextH === "number" && Number.isFinite(nextH)) {
+                        const clamped = Math.max(
+                          MIN_INPUT_HEIGHT,
+                          Math.min(MAX_INPUT_HEIGHT, Math.ceil(nextH)),
+                        );
+                        setInputHeight((prev) => (prev === clamped ? prev : clamped));
+                      }
+                    }
+              }
               multiline
+              textAlignVertical={inputHeight > MIN_INPUT_HEIGHT ? "top" : "center"}
               placeholder={t("chatComposerPlaceholder", { name: butlerName })}
               placeholderTextColor={theme.colors.foregroundMuted}
               style={[
                 styles.textInput,
                 {
                   height: inputHeight,
-                  maxHeight: 136,
+                  maxHeight: MAX_INPUT_HEIGHT,
                   color: theme.colors.foreground,
                 },
               ]}

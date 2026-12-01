@@ -23,28 +23,37 @@ import {
   View,
 } from "react-native";
 import {
+  deleteMemoryFactRpc,
   deleteTriggerRpc,
   dismissSuggestionRpc,
   installPresetRpc,
+  listMemoryFactsRpc,
   manageNativeScheduleRpc,
   manageWorkerRpc,
+  probeEventSensorsRpc,
   runTriggerNowRpc,
   sendChatMessageRpc,
   setGlobalPauseRpc,
   tidySessionsRpc,
   toggleTriggerRpc,
   updateButlerProfileRpc,
+  updateEventSensorRpc,
   upsertNativeScheduleRpc,
   upsertTriggerRpc,
   type ApprovalItem,
   type CatalogProvider,
   type DelegatedWorker,
+  type EventSensorState,
   type GovernanceLevel,
+  type MemoryEdge,
+  type MemoryFact,
+  type MemoryFactCategory,
   type NativeScheduleItem,
   type PresetId,
   type RoutineSuggestion,
   type TriggerKind,
   type TriggerSpec,
+  type UpdateEventSensorInput,
   type WorkerStatus,
 } from "../shared/contracts";
 import { DEFAULT_BOT_SETTINGS, paseoBotSettings } from "../shared/settings";
@@ -70,8 +79,11 @@ import {
   optimisticSetGlobalPaused,
   optimisticToggleTrigger,
   optimisticUpdateButlerProfile,
+  removeMemoryFactFromCache,
+  setMemoryFactsCache,
   setSelectedConsoleProvider,
   useBotSelector,
+  useMemoryFactsCache,
   useSelectedConsoleProvider,
   type ManagementDrawerSection,
 } from "./store";
@@ -313,24 +325,32 @@ const styles = StyleSheet.create({
 
 const DrawerSwitch = memo(function DrawerSwitch({
   enabled,
+  disabled = false,
+  label,
   theme,
   onToggle,
 }: {
   enabled: boolean;
+  disabled?: boolean;
+  label?: string;
   theme: PluginTheme;
   onToggle: () => void;
 }) {
   return (
     <Pressable
       accessibilityRole="switch"
-      accessibilityState={{ checked: enabled }}
+      accessibilityLabel={label}
+      accessibilityState={{ checked: enabled, disabled }}
+      disabled={disabled}
+      hitSlop={8}
       onPress={onToggle}
       style={[
         styles.ruleSwitchTrack,
         {
-          backgroundColor: enabled ? theme.colors.accent : theme.colors.surface2,
-          borderColor: enabled ? theme.colors.accent : theme.colors.border,
+          backgroundColor: enabled && !disabled ? theme.colors.accent : theme.colors.surface2,
+          borderColor: enabled && !disabled ? theme.colors.accent : theme.colors.border,
           alignItems: enabled ? "flex-end" : "flex-start",
+          opacity: disabled ? 0.55 : 1,
         },
       ]}
     >
@@ -338,13 +358,172 @@ const DrawerSwitch = memo(function DrawerSwitch({
         style={[
           styles.ruleSwitchThumb,
           {
-            backgroundColor: enabled
+            backgroundColor: enabled && !disabled
               ? theme.colors.accentForeground
               : theme.colors.foregroundMuted,
           },
         ]}
       />
     </Pressable>
+  );
+});
+
+const SENSOR_NAMES = { gmail: "sensorGmail", qq_email: "sensorQqEmail" } as const;
+const SENSOR_STATUSES = {
+  ready: "sensorReady",
+  unconfigured: "sensorUnconfigured",
+  error: "sensorError",
+} as const;
+
+const EventSensorRow = memo(function EventSensorRow({
+  sensor,
+  theme,
+  t,
+  busy,
+  onUpdate,
+}: {
+  sensor: EventSensorState;
+  theme: PluginTheme;
+  t: TranslateFn;
+  busy: boolean;
+  onUpdate: (input: UpdateEventSensorInput) => void;
+}) {
+  const [showMuteRules, setShowMuteRules] = useState(false);
+  const name = t(SENSOR_NAMES[sensor.kind]);
+  const unconfigured = sensor.availability === "unconfigured";
+  const statusColor = {
+    ready: theme.colors.statusSuccess,
+    unconfigured: theme.colors.foregroundMuted,
+    error: theme.colors.statusWarning,
+  }[sensor.availability];
+  const mutedColor = theme.colors.foregroundMuted;
+  const note = sensor.availabilityNote || (unconfigured ? t("sensorSetupRequired") : undefined);
+
+  return (
+    <View style={[styles.insetCard, { borderColor: theme.colors.border }]}>
+      <View style={styles.rowBetween}>
+        <View style={styles.rowWrapGap6}>
+          <Text style={[styles.text12Bold, { color: theme.colors.foreground }]}>{name}</Text>
+          <View style={[styles.pillBadge, { backgroundColor: theme.colors.surface2 }]}>
+            <Text style={[styles.text11Bold, { color: statusColor }]}>
+              {t(SENSOR_STATUSES[sensor.availability])}
+            </Text>
+          </View>
+        </View>
+        <DrawerSwitch
+          enabled={sensor.enabled}
+          disabled={unconfigured || busy}
+          label={name}
+          theme={theme}
+          onToggle={() => onUpdate({ id: sensor.id, enabled: !sensor.enabled })}
+        />
+      </View>
+      <Text numberOfLines={1} style={[styles.text11, { color: mutedColor }]}>
+        {t("sensorSummary", {
+          time: sensor.lastCheckedAt ? formatShortTime(sensor.lastCheckedAt) : t("sensorNeverChecked"),
+          filtered: sensor.filteredCount,
+          notified: sensor.notifiedCount,
+        })}
+      </Text>
+      {sensor.availability !== "ready" && note ? (
+        <Text style={[styles.text11, { color: mutedColor }]}>{note}</Text>
+      ) : null}
+      {sensor.muteRules.length > 0 ? (
+        <Pressable
+          accessibilityRole="button"
+          accessibilityState={{ expanded: showMuteRules }}
+          onPress={() => setShowMuteRules((shown) => !shown)}
+          style={[styles.rowCenterGap6, { alignSelf: "flex-start", paddingVertical: 4 }]}
+        >
+          <Text style={[styles.text11Bold, { color: mutedColor }]}>
+            {t("sensorMuteRules", { count: sensor.muteRules.length })}
+          </Text>
+          <Icon name={showMuteRules ? "ChevronUp" : "ChevronDown"} size={12} color={mutedColor} />
+        </Pressable>
+      ) : null}
+      {showMuteRules && sensor.muteRules.length > 0 ? (
+        <View style={styles.rowWrapGap6}>
+          {sensor.muteRules.map((rule) => (
+            <Pressable
+              key={rule}
+              accessibilityRole="button"
+              accessibilityLabel={t("sensorRemoveMute", { rule })}
+              accessibilityState={{ disabled: busy }}
+              disabled={busy}
+              onPress={() => onUpdate({ id: sensor.id, removeMuteRule: rule })}
+              style={[
+                styles.smallBtn,
+                { maxWidth: "100%", borderColor: theme.colors.border, opacity: busy ? 0.55 : 1 },
+              ]}
+            >
+              <Text numberOfLines={1} style={[styles.text11, { color: mutedColor, flexShrink: 1 }]}>
+                {rule}
+              </Text>
+              <Icon name="X" size={12} color={mutedColor} />
+            </Pressable>
+          ))}
+        </View>
+      ) : null}
+    </View>
+  );
+});
+
+const EventSensorsCard = memo(function EventSensorsCard({ theme, t }: {
+  theme: PluginTheme;
+  t: TranslateFn;
+}) {
+  const sensors = useBotSelector((snapshot) => snapshot.sensors);
+  const updateSensor = useRpc(updateEventSensorRpc);
+  const probeSensors = useRpc(probeEventSensorsRpc);
+  const toast = useToast();
+  const inFlight = useRef(false);
+  const [pending, setPending] = useState<"probe" | "update" | null>(null);
+
+  const runSensorAction = useCallback(async (input?: UpdateEventSensorInput) => {
+    if (inFlight.current) return;
+    inFlight.current = true;
+    setPending(input ? "update" : "probe");
+    try {
+      if (input) await updateSensor(input);
+      else await probeSensors({});
+    } catch {
+      toast.error(t(input ? "sensorUpdateFailed" : "sensorProbeFailed"));
+    } finally {
+      inFlight.current = false;
+      setPending(null);
+    }
+  }, [probeSensors, t, toast, updateSensor]);
+
+  return (
+    <View style={[styles.card, { backgroundColor: theme.colors.surface1, borderColor: theme.colors.border }]}>
+      <View style={styles.rowBetween}>
+        <Text style={[styles.title14, { color: theme.colors.foreground }]}>{t("sensorTitle")}</Text>
+        <Pressable
+          accessibilityRole="button"
+          accessibilityState={{ disabled: pending !== null, busy: pending === "probe" }}
+          disabled={pending !== null}
+          onPress={() => void runSensorAction()}
+          style={[styles.smallBtn, { borderColor: theme.colors.border, opacity: pending ? 0.55 : 1 }]}
+        >
+          <Icon name="RefreshCw" size={12} color={theme.colors.foregroundMuted} />
+          <Text style={[styles.text11Bold, { color: theme.colors.foregroundMuted }]}>
+            {t(pending === "probe" ? "sensorRefreshing" : "sensorRefresh")}
+          </Text>
+        </Pressable>
+      </View>
+      {sensors?.length ? sensors.map((sensor) => (
+        <EventSensorRow
+          key={sensor.id}
+          sensor={sensor}
+          theme={theme}
+          t={t}
+          busy={pending !== null}
+          onUpdate={runSensorAction}
+        />
+      )) : (
+        <Text style={[styles.text11, { color: theme.colors.foregroundMuted }]}>{t("sensorEmpty")}</Text>
+      )}
+    </View>
   );
 });
 
@@ -571,6 +750,7 @@ const RulesDrawerSection = memo(function RulesDrawerSection({
 
   return (
     <View style={{ gap: 12 }}>
+      <EventSensorsCard theme={theme} t={t} />
       <View style={styles.rowBetween}>
         <View style={styles.flex1Gap2}>
           <Text style={[styles.text12Semi, { color: theme.colors.foreground }]}>
@@ -1363,6 +1543,434 @@ const ApprovalsDrawerSection = memo(function ApprovalsDrawerSection({
   );
 });
 
+const FACT_CATEGORY_KEYS: Record<
+  MemoryFactCategory,
+  | "memoryFactCat_preference"
+  | "memoryFactCat_asset"
+  | "memoryFactCat_project"
+  | "memoryFactCat_commitment"
+  | "memoryFactCat_person"
+  | "memoryFactCat_knowledge"
+> = {
+  preference: "memoryFactCat_preference",
+  asset: "memoryFactCat_asset",
+  project: "memoryFactCat_project",
+  commitment: "memoryFactCat_commitment",
+  person: "memoryFactCat_person",
+  knowledge: "memoryFactCat_knowledge",
+};
+
+const MEMORY_FACTS_FETCH_LIMIT = 100;
+const MEMORY_FACTS_SEARCH_DEBOUNCE_MS = 220;
+
+const RememberedFactsCard = memo(function RememberedFactsCard({
+  theme,
+  t,
+}: {
+  theme: PluginTheme;
+  t: TranslateFn;
+}) {
+  const toast = useToast();
+  const listMemoryFacts = useRpc(listMemoryFactsRpc);
+  const deleteMemoryFact = useRpc(deleteMemoryFactRpc);
+  const cached = useMemoryFactsCache();
+
+  const [search, setSearch] = useState("");
+  const [searchResult, setSearchResult] = useState<{
+    query: string;
+    facts: MemoryFact[];
+    edges: MemoryEdge[];
+  } | null>(null);
+  const [loading, setLoading] = useState(!cached.loaded);
+  const [refreshing, setRefreshing] = useState(false);
+  const [loadFailed, setLoadFailed] = useState(false);
+  const [deletingIds, setDeletingIds] = useState<Record<string, boolean>>({});
+
+  const mountedRef = useRef(true);
+  const requestSeqRef = useRef(0);
+  const cachedLoadedRef = useRef(cached.loaded);
+  cachedLoadedRef.current = cached.loaded;
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
+
+  const fetchFacts = useCallback(
+    async (query: string, opts?: { manual?: boolean }) => {
+      const cleanQuery = query.trim();
+      const seq = ++requestSeqRef.current;
+      if (opts?.manual) setRefreshing(true);
+      else if (!cleanQuery && !cachedLoadedRef.current) setLoading(true);
+      setLoadFailed(false);
+
+      try {
+        const res = await listMemoryFacts({
+          ...(cleanQuery ? { query: cleanQuery } : {}),
+          limit: MEMORY_FACTS_FETCH_LIMIT,
+        });
+        if (!mountedRef.current || seq !== requestSeqRef.current) return;
+        if (!cleanQuery) {
+          setMemoryFactsCache(res.facts, res.edges);
+          setSearchResult(null);
+        } else {
+          setSearchResult({
+            query: cleanQuery,
+            facts: res.facts,
+            edges: res.edges,
+          });
+        }
+      } catch {
+        if (!mountedRef.current || seq !== requestSeqRef.current) return;
+        setLoadFailed(true);
+      } finally {
+        if (mountedRef.current && seq === requestSeqRef.current) {
+          setLoading(false);
+          setRefreshing(false);
+        }
+      }
+    },
+    [listMemoryFacts],
+  );
+
+  // Lazy load on mount and debounced server query when searching
+  useEffect(() => {
+    const trimmed = search.trim();
+    if (!trimmed) {
+      setSearchResult(null);
+      void fetchFacts("");
+      return;
+    }
+    const timer = setTimeout(() => {
+      void fetchFacts(trimmed);
+    }, MEMORY_FACTS_SEARCH_DEBOUNCE_MS);
+    return () => clearTimeout(timer);
+  }, [fetchFacts, search]);
+
+  const trimmedQuery = search.trim();
+
+  const { visibleFacts, activeEdges } = useMemo(() => {
+    if (!trimmedQuery) {
+      return { visibleFacts: cached.facts, activeEdges: cached.edges };
+    }
+    if (searchResult && searchResult.query === trimmedQuery) {
+      return { visibleFacts: searchResult.facts, activeEdges: searchResult.edges };
+    }
+    const lower = trimmedQuery.toLowerCase();
+    const localFiltered = cached.facts.filter((f) => {
+      if (f.fact.toLowerCase().includes(lower)) return true;
+      if (f.projectKey && f.projectKey.toLowerCase().includes(lower)) return true;
+      return f.entities.some((e) => e.toLowerCase().includes(lower));
+    });
+    return { visibleFacts: localFiltered, activeEdges: cached.edges };
+  }, [cached.edges, cached.facts, searchResult, trimmedQuery]);
+
+  const entityToProject = useMemo(() => {
+    const map = new Map<string, string>();
+    for (const edge of activeEdges) {
+      if (!edge.projectKey) continue;
+      const fromKey = edge.fromEntity.trim().toLowerCase();
+      const toKey = edge.toEntity.trim().toLowerCase();
+      if (fromKey && !map.has(fromKey)) map.set(fromKey, edge.projectKey);
+      if (toKey && !map.has(toKey)) map.set(toKey, edge.projectKey);
+    }
+    return map;
+  }, [activeEdges]);
+
+  const handleForget = useCallback(
+    async (fact: MemoryFact) => {
+      if (deletingIds[fact.id]) return;
+      setDeletingIds((prev) => ({ ...prev, [fact.id]: true }));
+      try {
+        const res = await deleteMemoryFact({ id: fact.id });
+        if (!mountedRef.current) return;
+        if (!res.ok) {
+          toast.error(t("memoryFactDeleteFailed"));
+          return;
+        }
+        removeMemoryFactFromCache(fact.id);
+        setSearchResult((prev) =>
+          prev
+            ? { ...prev, facts: prev.facts.filter((item) => item.id !== fact.id) }
+            : prev,
+        );
+        toast.show(t("memoryFactDeletedToast"), { variant: "success" });
+      } catch {
+        if (mountedRef.current) {
+          toast.error(t("memoryFactDeleteFailed"));
+        }
+      } finally {
+        if (mountedRef.current) {
+          setDeletingIds((prev) => {
+            if (!prev[fact.id]) return prev;
+            const next = { ...prev };
+            delete next[fact.id];
+            return next;
+          });
+        }
+      }
+    },
+    [deleteMemoryFact, deletingIds, t, toast],
+  );
+
+  const totalBadgeCount = visibleFacts.length;
+
+  return (
+    <View
+      style={[
+        styles.card,
+        {
+          borderColor: theme.colors.border,
+          backgroundColor: theme.colors.surface1,
+          gap: 10,
+        },
+      ]}
+    >
+      <View style={styles.rowBetween}>
+        <View style={[styles.rowCenterGap6, styles.flex1]}>
+          <Text style={[styles.title14, { color: theme.colors.foreground }]}>
+            {t("memoryFactsTitle")}
+          </Text>
+          {cached.loaded || totalBadgeCount > 0 ? (
+            <View
+              style={[styles.pillBadge, { backgroundColor: theme.colors.surface2 }]}
+            >
+              <Text style={[styles.text11Bold, { color: theme.colors.foregroundMuted }]}>
+                {t("memoryFactsCount", { count: totalBadgeCount })}
+              </Text>
+            </View>
+          ) : null}
+        </View>
+        <Pressable
+          accessibilityRole="button"
+          accessibilityState={{ disabled: refreshing, busy: refreshing }}
+          disabled={refreshing}
+          onPress={() => void fetchFacts(search, { manual: true })}
+          style={[
+            styles.smallBtn,
+            {
+              borderColor: theme.colors.border,
+              opacity: refreshing ? 0.55 : 1,
+            },
+          ]}
+        >
+          <Icon name="RefreshCw" size={12} color={theme.colors.foregroundMuted} />
+          <Text style={[styles.text11Bold, { color: theme.colors.foregroundMuted }]}>
+            {t(refreshing ? "memoryFactsRefreshing" : "memoryFactsRefresh")}
+          </Text>
+        </Pressable>
+      </View>
+
+      <View
+        style={[
+          styles.searchBox,
+          {
+            borderColor: search ? theme.colors.accent : theme.colors.border,
+            backgroundColor: theme.colors.surface2,
+          },
+        ]}
+      >
+        <Icon name="Search" size={12} color={theme.colors.foregroundMuted} />
+        <TextInput
+          value={search}
+          onChangeText={setSearch}
+          placeholder={t("memoryFactsSearchPlaceholder")}
+          placeholderTextColor={theme.colors.foregroundMuted}
+          style={[styles.searchInput, { color: theme.colors.foreground }]}
+        />
+        {search ? (
+          <Pressable
+            accessibilityRole="button"
+            hitSlop={6}
+            onPress={() => setSearch("")}
+          >
+            <Icon name="X" size={12} color={theme.colors.foregroundMuted} />
+          </Pressable>
+        ) : null}
+      </View>
+
+      {loading && visibleFacts.length === 0 ? (
+        <Text style={[styles.text12, { color: theme.colors.foregroundMuted }]}>
+          {t("memoryFactsLoading")}
+        </Text>
+      ) : loadFailed && visibleFacts.length === 0 ? (
+        <View style={[styles.rowBetween, { paddingVertical: 4 }]}>
+          <Text
+            style={[
+              styles.text12,
+              styles.flex1,
+              { color: theme.colors.foregroundMuted },
+            ]}
+          >
+            {t("memoryFactsLoadFailed")}
+          </Text>
+          <Pressable
+            accessibilityRole="button"
+            onPress={() => void fetchFacts(search, { manual: true })}
+            style={[
+              styles.smallBtn,
+              {
+                borderColor: theme.colors.border,
+                backgroundColor: theme.colors.surface2,
+              },
+            ]}
+          >
+            <Text style={[styles.text11Bold, { color: theme.colors.accent }]}>
+              {t("memoryFactsRetry")}
+            </Text>
+          </Pressable>
+        </View>
+      ) : visibleFacts.length === 0 ? (
+        <Text style={[styles.text12, { color: theme.colors.foregroundMuted }]}>
+          {trimmedQuery ? t("memoryFactsNoMatch") : t("memoryFactsEmpty")}
+        </Text>
+      ) : (
+        <View style={{ gap: 8 }}>
+          {visibleFacts.map((fact) => {
+            const isDeleting = Boolean(deletingIds[fact.id]);
+            const resolvedProject =
+              fact.projectKey ||
+              fact.entities
+                .map((e) => entityToProject.get(e.trim().toLowerCase()))
+                .find((p): p is string => Boolean(p));
+            const projectLower = resolvedProject?.trim().toLowerCase();
+            const seenEntities = new Set<string>();
+            const entityTags: string[] = [];
+            for (const rawEntity of fact.entities) {
+              const clean = rawEntity.trim();
+              const lower = clean.toLowerCase();
+              if (!clean || lower === projectLower || seenEntities.has(lower)) continue;
+              seenEntities.add(lower);
+              entityTags.push(clean);
+              if (entityTags.length >= 6) break;
+            }
+
+            return (
+              <View
+                key={fact.id}
+                style={[
+                  styles.insetCard,
+                  {
+                    borderColor: theme.colors.border,
+                    backgroundColor: theme.colors.surface2,
+                    opacity: isDeleting ? 0.55 : 1,
+                  },
+                ]}
+              >
+                <View style={styles.rowBetween}>
+                  <View style={[styles.rowWrapGap6, styles.flex1]}>
+                    <View
+                      style={[
+                        styles.pillBadge,
+                        { backgroundColor: theme.colors.surface1 },
+                      ]}
+                    >
+                      <Text style={[styles.text11Bold, { color: theme.colors.accent }]}>
+                        {t(FACT_CATEGORY_KEYS[fact.category])}
+                      </Text>
+                    </View>
+                    {resolvedProject ? (
+                      <View
+                        style={[
+                          styles.pillBadge,
+                          styles.rowCenterGap6,
+                          {
+                            backgroundColor: theme.colors.surface1,
+                            gap: 4,
+                            flexShrink: 1,
+                            maxWidth: "100%",
+                          },
+                        ]}
+                      >
+                        <Icon
+                          name="Folder"
+                          size={10}
+                          color={theme.colors.foregroundMuted}
+                        />
+                        <Text
+                          numberOfLines={1}
+                          style={[
+                            styles.text11,
+                            { color: theme.colors.foregroundMuted, flexShrink: 1 },
+                          ]}
+                        >
+                          {resolvedProject}
+                        </Text>
+                      </View>
+                    ) : null}
+                  </View>
+
+                  <Pressable
+                    accessibilityRole="button"
+                    accessibilityLabel={t("memoryFactForgetA11y", { fact: fact.fact })}
+                    accessibilityState={{ disabled: isDeleting, busy: isDeleting }}
+                    disabled={isDeleting}
+                    hitSlop={6}
+                    onPress={() => void handleForget(fact)}
+                    style={[
+                      styles.smallBtn,
+                      {
+                        borderColor: theme.colors.border,
+                        backgroundColor: theme.colors.surface1,
+                        paddingHorizontal: 8,
+                        paddingVertical: 3.5,
+                      },
+                    ]}
+                  >
+                    <Icon
+                      name="Trash2"
+                      size={11}
+                      color={theme.colors.statusDanger}
+                    />
+                    <Text
+                      style={[
+                        styles.text11,
+                        { color: theme.colors.statusDanger },
+                      ]}
+                    >
+                      {t(isDeleting ? "memoryFactForgetting" : "memoryFactForget")}
+                    </Text>
+                  </Pressable>
+                </View>
+
+                <Text style={[styles.text12, { color: theme.colors.foreground }]}>
+                  {fact.fact}
+                </Text>
+
+                {entityTags.length > 0 ? (
+                  <View style={styles.rowWrapGap6}>
+                    {entityTags.map((entity) => (
+                      <View
+                        key={entity}
+                        style={[
+                          styles.pillBadge,
+                          { backgroundColor: theme.colors.surface1 },
+                        ]}
+                      >
+                        <Text
+                          numberOfLines={1}
+                          style={[
+                            styles.text11,
+                            { color: theme.colors.foregroundMuted },
+                          ]}
+                        >
+                          {entity}
+                        </Text>
+                      </View>
+                    ))}
+                  </View>
+                ) : null}
+              </View>
+            );
+          })}
+        </View>
+      )}
+    </View>
+  );
+});
+
 const MemoryDrawerSection = memo(function MemoryDrawerSection({
   theme,
   t,
@@ -1400,65 +2008,69 @@ const MemoryDrawerSection = memo(function MemoryDrawerSection({
   }, [slice.memoryContent]);
 
   return (
-    <View
-      style={[
-        styles.card,
-        {
-          borderColor: theme.colors.border,
-          backgroundColor: theme.colors.surface1,
-          gap: 10,
-        },
-      ]}
-    >
-      <View style={styles.rowBetween}>
-        <View style={styles.flex1Gap2}>
-          <Text style={[styles.title14, { color: theme.colors.foreground }]}>
-            {t("memorySectionTitle")}
-          </Text>
-          <Text
-            selectable
-            style={[styles.text11, { color: theme.colors.foregroundMuted }]}
+    <View style={{ gap: 12 }}>
+      <View
+        style={[
+          styles.card,
+          {
+            borderColor: theme.colors.border,
+            backgroundColor: theme.colors.surface1,
+            gap: 10,
+          },
+        ]}
+      >
+        <View style={styles.rowBetween}>
+          <View style={styles.flex1Gap2}>
+            <Text style={[styles.title14, { color: theme.colors.foreground }]}>
+              {t("memorySectionTitle")}
+            </Text>
+            <Text
+              selectable
+              style={[styles.text11, { color: theme.colors.foregroundMuted }]}
+            >
+              {shortenPathForDisplay(slice.memoryPath)}
+            </Text>
+          </View>
+          <Pressable
+            accessibilityRole="button"
+            onPress={onOpenMemoryModal}
+            style={[
+              styles.primaryBtn,
+              { backgroundColor: theme.colors.accent },
+            ]}
           >
-            {shortenPathForDisplay(slice.memoryPath)}
-          </Text>
+            <Icon name="Pencil" size={12} color={theme.colors.accentForeground} />
+            <Text style={[styles.text12Bold, { color: theme.colors.accentForeground }]}>
+              {t("editMemory")}
+            </Text>
+          </Pressable>
         </View>
-        <Pressable
-          accessibilityRole="button"
-          onPress={onOpenMemoryModal}
-          style={[
-            styles.primaryBtn,
-            { backgroundColor: theme.colors.accent },
-          ]}
-        >
-          <Icon name="Pencil" size={12} color={theme.colors.accentForeground} />
-          <Text style={[styles.text12Bold, { color: theme.colors.accentForeground }]}>
-            {t("editMemory")}
-          </Text>
-        </Pressable>
+
+        <Markdown>
+          {expanded || !isTruncated ? slice.memoryContent || previewMd : previewMd}
+        </Markdown>
+
+        {isTruncated ? (
+          <Pressable
+            accessibilityRole="button"
+            onPress={() => setExpanded((v) => !v)}
+            style={styles.rowCenterGap6}
+          >
+            <Icon
+              name={expanded ? "ChevronUp" : "ChevronDown"}
+              size={13}
+              color={theme.colors.accent}
+            />
+            <Text style={[styles.text12Semi, { color: theme.colors.accent }]}>
+              {expanded
+                ? t("memoryCollapse")
+                : t("memoryExpandAll", { lines: totalLines })}
+            </Text>
+          </Pressable>
+        ) : null}
       </View>
 
-      <Markdown>
-        {expanded || !isTruncated ? slice.memoryContent || previewMd : previewMd}
-      </Markdown>
-
-      {isTruncated ? (
-        <Pressable
-          accessibilityRole="button"
-          onPress={() => setExpanded((v) => !v)}
-          style={styles.rowCenterGap6}
-        >
-          <Icon
-            name={expanded ? "ChevronUp" : "ChevronDown"}
-            size={13}
-            color={theme.colors.accent}
-          />
-          <Text style={[styles.text12Semi, { color: theme.colors.accent }]}>
-            {expanded
-              ? t("memoryCollapse")
-              : t("memoryExpandAll", { lines: totalLines })}
-          </Text>
-        </Pressable>
-      ) : null}
+      <RememberedFactsCard theme={theme} t={t} />
     </View>
   );
 });

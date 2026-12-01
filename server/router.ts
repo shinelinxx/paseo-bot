@@ -61,6 +61,9 @@ export interface ClassifyMessageInput {
     "id" | "role" | "kind" | "text" | "triggerId" | "triggerName" | "createdAt"
   >[];
   replyToMessageId?: string;
+  rewrittenIntent?: string;
+  resolvedProjectKey?: string;
+  agentCardTargetCwd?: string;
 }
 
 export interface CatalogProviderAvailability {
@@ -87,7 +90,7 @@ const LOCAL_RESUME_RE =
 const LOCAL_TIDY_RE = /^\/tidy(?:\s+(preview|apply|now))?$/iu;
 
 const MEMORY_OR_MUTE_SIGNAL_RE =
-  /(?:停用了|不用赎回|不用提醒|别再提醒|不再提醒|换[成成了]|我换\s*[A-Za-z0-9_.-]+\s*了|改用|以后按|记住|帮我记一下|忽略.*提醒|静音)/iu;
+  /(?:停用了|不用赎回|不用提醒|别再提醒|不再提醒|别推了?|不再推|以后别推|不要再推|换[成成了]|我换\s*[A-Za-z0-9_.-]+\s*了|改用|以后按|记住|帮我记一下|忽略.*提醒|静音)/iu;
 const PROFILE_RENAME_SIGNAL_RE =
   /(?:叫你|给你取名|给你起名|你以后叫|以后你就叫|以后叫我|平时叫我|称呼我)/iu;
 
@@ -352,21 +355,27 @@ export function classifyMessageTier(input: ClassifyMessageInput): RoutingDecisio
     };
   }
 
-  // 7. Tool verification / workspace action / delegation -> L2
+  // 7. Tool verification / workspace action / delegation / high-confidence Agent Card route -> L2
+  const intentForActionCheck = (input.rewrittenIntent ?? "").trim() || cleanText;
   if (
     cleanText &&
-    (EXPLICIT_PATH_URL_CMD_RE.test(cleanText) ||
+    (Boolean(input.agentCardTargetCwd?.trim()) ||
+      EXPLICIT_PATH_URL_CMD_RE.test(cleanText) ||
       TOOL_OR_ACTION_SIGNAL_RE.test(cleanText) ||
       matchesWorkspaceWithActionIntent(
-        cleanText,
+        intentForActionCheck,
         input.knownWorkspaces,
         input.memoryContent,
+      ) ||
+      Boolean(
+        input.resolvedProjectKey &&
+          WORKSPACE_EXEC_VERB_RE.test(cleanText),
       ))
   ) {
     return {
       tier: "L2",
       reason: "tool_or_workspace_action",
-      immediateAckText: buildImmediateAckText("L2", cleanText),
+      immediateAckText: buildImmediateAckText("L2", intentForActionCheck),
     };
   }
 
@@ -653,7 +662,7 @@ const COMPANY_INTERMEDIATE_CONTENT_RE =
   /(?:\[(?:DISPATCH|HANDOFF|GATE|HEARTBEAT|ESCALATE|BOARD DIRECTIVE)\]|READY_FOR_GATE|原子工单派发|工单交付|质量与风控门禁|正在(?:派工|自测|排查|审阅|修复)|(?:派工|自测|排查|审阅)中)/iu;
 
 const COORDINATOR_DISPATCH_ACK_ONLY_RE =
-  /(?:\[(?:DISPATCH|HANDOFF|GATE|HEARTBEAT|BOARD DIRECTIVE)\]|READY_FOR_GATE|原子工单派发|工单交付|质量与风控门禁|正在(?:派工|自测|排查|审阅|修复)|(?:派工|自测|排查|审阅)中|已(?:立项|拆单|拆解|派单|派发|指派)[^\n。]{0,36}(?:部|组|岗|操作员|执行|跟进|处理)|正在等待[^\n。]{0,24}(?:部|组|岗)|待[^\n。]{0,24}(?:门禁|验收|质控|红队)[^\n。]{0,16}汇报)/iu;
+  /(?:\[(?:DISPATCH|HANDOFF|GATE|HEARTBEAT|BOARD DIRECTIVE)\]|READY_FOR_GATE|原子工单派发|工单交付|质量与风控门禁|正在(?:派工|自测|排查|审阅|修复)|(?:派工|自测|排查|审阅)中|后台沉淀同步|已合入送审|终审层已就绪|已(?:立项|拆单|拆解|派单|派发|指派)[^\n。]{0,36}(?:部|组|岗|操作员|执行|跟进|处理)|已派[^\n。]{0,16}(?:组|部|岗)|已收到[^\n。]{0,16}(?:组|部|岗|跨项目转交)[^\n。]{0,24}(?:结论|核查|只读|回传)?|正在等待[^\n。]{0,24}(?:部|组|岗)|待[^\n。]{0,24}(?:门禁|验收|质控|红队)[^\n。]{0,16}汇报|待[^\n。]{0,20}(?:实证回传|复测终审|复核终审|终审))/iu;
 
 const GENERIC_SECTION_HEADING_RE =
   /^(?:总结|小结|概述|核心结论|结论|执行结果|处理结果|发版说明|发布说明|更新内容|变更摘要|summary|overview|conclusion|result|release\s+notes?)[：:\s]*$/iu;
@@ -719,11 +728,11 @@ export function evaluateWorkerTurnForStream(
   const isRelease = hasReleaseOrMilestoneSignal(rawText, title);
 
   if (input.pendingCoordinatorReport) {
-    if (isRelease) {
-      return { shouldSync: true, reason: "release_or_milestone" };
-    }
     if (COORDINATOR_DISPATCH_ACK_ONLY_RE.test(rawText)) {
       return { shouldSync: false, reason: "company_intermediate_turn" };
+    }
+    if (isRelease) {
+      return { shouldSync: true, reason: "release_or_milestone" };
     }
     return { shouldSync: true, reason: "coordinator_completion" };
   }
@@ -785,9 +794,39 @@ function truncateSafeMarkdown(text: string, maxChars: number): string {
   return `${clean.slice(0, Math.max(1, safeCut)).trimEnd()}…`;
 }
 
+function isDanglingColonHeading(line: string): boolean {
+  const plain = line.replace(/\*\*|__|`/g, "").trim();
+  if (!plain) return true;
+  if (!/[：:]$/u.test(plain)) return false;
+  return plain.length <= 44;
+}
+
+function stripDevJargonForMainBubble(text: string): string {
+  return text
+    .replace(/[（(]\s*(?:详见|台账见|见)\s*\[[^\]\n]+\]\(file:\/\/\/[^)\s]+\)\s*[）)]/gu, "")
+    .replace(/\[[^\]\n]+\]\(file:\/\/\/[^)\s]+\)/gu, "")
+    .replace(/\bfile:\/\/\/[^\s)）\]】]+/gi, "")
+    .replace(
+      /[（(]\s*(?:`?[a-zA-Z0-9_./-]+\.(?:ts|tsx|js|jsx|mjs|cjs|py|json|md)(?:#L\d+(?:-L?\d+)?)?`?(?:\s*[、,，/与和]\s*)?)+\s*[）)]/gu,
+      "",
+    )
+    .replace(
+      /(?:[·、,，；;\s]*)(?:\bpregate\b(?:\s*(?:PASS|\d+\s*\/\s*\d+))?|\bPre-Gate\s*(?:PASS|\d+\s*\/\s*\d+)|\bnpm\s+(?:run\s+)?(?:test|typecheck)(?:\s+\d+\s*\/\s*\d+)?|\btsc\s+--noEmit\b)/giu,
+      "",
+    )
+    .replace(/`[a-zA-Z0-9_./-]+\.(?:ts|tsx|js|jsx|mjs|cjs|py)(?:#L\d+(?:-L?\d+)?)?`/g, "")
+    .replace(/\s*[·、]\s*(?=[。！？!?；;，,）)]|$)/gu, "")
+    .replace(/[（(]\s*[）)]/g, "")
+    .replace(/\s{2,}/g, " ")
+    .replace(/^[·、,，；;\s]+/u, "")
+    .trim();
+}
+
 /**
  * Condense verbose multi-section dev/release reports into a 1–3 sentence conclusion-first
  * short bubble (`<= maxChars`), preserving the full original markdown in `details`.
+ * ISS-010: Eliminates `：。` malformed punctuation, strips dangling colon subheadings,
+ * and moves dev/test jargon (`pregate`, `npm test`, `file:///`, bare code filenames) into `details`.
  */
 export function buildConclusionSummary(
   rawText: string,
@@ -801,8 +840,9 @@ export function buildConclusionSummary(
   }
 
   const hadCodeOrTable = /```|\n\|[^\n]+\|\n\|[-:\s|]+\|/m.test(full);
+  let strippedJargonOrHeadings = false;
 
-  // Strip code blocks, markdown tables, horizontal rules, and mechanical prefixes
+  // Strip code blocks, markdown tables, horizontal rules, dangling colon headings, and mechanical prefixes
   const stripped = full
     .replace(/```[\s\S]*?```/g, "\n")
     .split(/\r?\n/)
@@ -816,22 +856,41 @@ export function buildConclusionSummary(
     })
     .map((line) => {
       const noHeading = line.replace(/^#{1,6}\s+/, "").trim();
-      if (GENERIC_SECTION_HEADING_RE.test(noHeading)) return "";
-      return noHeading
+      if (GENERIC_SECTION_HEADING_RE.test(noHeading)) {
+        strippedJargonOrHeadings = true;
+        return "";
+      }
+      const unprefixed = noHeading
         .replace(/^(?:[-*+]|\d+\.)\s+(?:\[[ xX]\]\s+)?/, "")
         .replace(
           /^(?:【(?:告警|提醒|系统通知|发版通知)】\s*|(?:已完成|子任务已完成|正在处理)\s*[：:·]\s*(?:任务\s*[·：:]\s*)?)/u,
           "",
         )
         .trim();
+      if (isDanglingColonHeading(unprefixed)) {
+        strippedJargonOrHeadings = true;
+        return "";
+      }
+      const cleaned = stripDevJargonForMainBubble(unprefixed);
+      if (cleaned !== unprefixed) {
+        strippedJargonOrHeadings = true;
+      }
+      if (!cleaned || isDanglingColonHeading(cleaned)) {
+        strippedJargonOrHeadings = true;
+        return "";
+      }
+      return cleaned;
     })
     .filter(Boolean);
 
   if (stripped.length === 0) {
-    const fallback = truncateSafeMarkdown(cleanHeadingTitle || full, maxChars);
+    const fallbackRaw = stripDevJargonForMainBubble(cleanHeadingTitle || full) || cleanHeadingTitle || full;
+    const fallback = truncateSafeMarkdown(fallbackRaw, maxChars)
+      .replace(/[：:]\s*。/g, "。")
+      .replace(/[：:]\s*$/u, "。");
     return {
       text: fallback,
-      details: full.length > fallback.length ? full : undefined,
+      details: full.length > fallback.length || strippedJargonOrHeadings ? full : undefined,
     };
   }
 
@@ -847,7 +906,7 @@ export function buildConclusionSummary(
     const parts = line
       .split(/(?<=[。！？!?；;])\s+/u)
       .map((p) => p.trim())
-      .filter(Boolean);
+      .filter((p) => Boolean(p) && !isDanglingColonHeading(p));
     for (const part of parts) {
       sentences.push(part);
       if (sentences.length >= 4) break;
@@ -858,7 +917,9 @@ export function buildConclusionSummary(
   let acc = "";
   let count = 0;
   for (const seg of sentences) {
-    const normalizedSeg = /[。！？!?…`*_)\]]$/u.test(seg) ? seg : `${seg}。`;
+    const cleanSeg = seg.replace(/[：:]\s*$/u, "").trim();
+    if (!cleanSeg) continue;
+    const normalizedSeg = /[。！？!?…`*_)\]：:]$/u.test(cleanSeg) ? cleanSeg : `${cleanSeg}。`;
     const candidate = acc ? `${acc} ${normalizedSeg}` : normalizedSeg;
     if (count === 0) {
       acc = truncateSafeMarkdown(candidate, maxChars);
@@ -872,9 +933,12 @@ export function buildConclusionSummary(
     }
   }
 
-  const finalSummary = truncateSafeMarkdown(acc || orderedLines[0], maxChars);
+  const finalSummary = truncateSafeMarkdown(acc || orderedLines[0], maxChars)
+    .replace(/[：:]\s*。/g, "。")
+    .replace(/\s*[：:]\s*$/u, "。");
   const needsDetails =
     hadCodeOrTable ||
+    strippedJargonOrHeadings ||
     stripped.length > count ||
     full.length > finalSummary.length + 24;
 
@@ -901,13 +965,14 @@ export function ensureAgentJumpLink(
   agentId: string | undefined,
   title?: string,
 ): ChatInlineLink[] {
-  const out = [...links];
-  if (!agentId || !agentId.trim()) return out;
-  const targetUrl = `paseo://agent/${agentId.trim()}`;
-  if (!out.some((l) => l.url === targetUrl)) {
-    out.push(buildAgentJumpLink(agentId.trim(), title));
-  }
-  return out.slice(0, 6);
+  const cleanId = agentId?.trim();
+  if (!cleanId) return links.slice(0, 6);
+  const targetUrl = `paseo://agent/${cleanId}`;
+  const existingAgentLink = links.find((l) => l.url === targetUrl);
+  const agentLink = existingAgentLink ?? buildAgentJumpLink(cleanId, title);
+  const otherLinks = links.filter((l) => l.url !== targetUrl).slice(0, 5);
+  // Reserve a guaranteed slot for the origin session jump link so 6+ file links can never evict it
+  return [...otherLinks, agentLink];
 }
 
 /**

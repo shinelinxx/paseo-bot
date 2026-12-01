@@ -11,53 +11,53 @@ test("computeHiddenPinnedProjects hides only projects with pinned workspaces and
   const kbKey = encodeSidebarProjectGroupKey(
     hostId,
     "prj_kb",
-    "/Users/shinelin/Documents/KnowledgeBase",
+    "/home/demo/Documents/KnowledgeBase",
   );
   const mpKey = encodeSidebarProjectGroupKey(
     hostId,
     "prj_mp",
-    "/Users/shinelin/Documents/MoneyPrinter",
+    "/home/demo/Documents/AlphaCommerce",
   );
   const genKey = encodeSidebarProjectGroupKey(
     hostId,
     "prj_gen",
-    "/Users/shinelin/Documents/General",
+    "/home/demo/Documents/General",
   );
-  const ibkrKey = encodeSidebarProjectGroupKey(
+  const quantKey = encodeSidebarProjectGroupKey(
     hostId,
-    "prj_ibkr",
-    "/Users/shinelin/Documents/ibkr-trader",
+    "prj_quant",
+    "/home/demo/Documents/quant-studio",
   );
   const botKey = encodeSidebarProjectGroupKey(
     hostId,
     "prj_bot",
-    "/Users/shinelin/Documents/paseo/paseo-bot",
+    "/home/demo/Documents/paseo/paseo-bot",
   );
 
   const spec = computeHiddenPinnedProjects({
     projectGroups: [
       { key: kbKey, title: "KnowledgeBase" },
-      { key: mpKey, title: "MoneyPrinter" },
+      { key: mpKey, title: "AlphaCommerce" },
       { key: genKey, title: "General" },
-      { key: ibkrKey, title: "ibkr-trader" },
+      { key: quantKey, title: "quant-studio" },
       { key: botKey, title: "paseo-bot" },
     ],
     pinnedWorkspaceGroups: [
       { key: kbKey, title: "KnowledgeBase" },
-      { key: mpKey, title: "MoneyPrinter" },
+      { key: mpKey, title: "AlphaCommerce" },
       { key: genKey, title: "General" },
     ],
     unpinnedWorkspaceGroups: [
       { key: genKey, title: "General" },
-      { key: ibkrKey, title: "ibkr-trader" },
+      { key: quantKey, title: "quant-studio" },
     ],
   });
 
-  // MoneyPrinter & KnowledgeBase are pinned with 0 unpinned workspaces -> hidden
-  assert.equal(spec.safeDisplayNames.has("MoneyPrinter"), true);
+  // AlphaCommerce & KnowledgeBase are pinned with 0 unpinned workspaces -> hidden
+  assert.equal(spec.safeDisplayNames.has("AlphaCommerce"), true);
   assert.equal(spec.safeDisplayNames.has("KnowledgeBase"), true);
   assert.equal(
-    spec.viewKeys.has(`host:${hostId}:/Users/shinelin/Documents/MoneyPrinter`),
+    spec.viewKeys.has(`host:${hostId}:/home/demo/Documents/AlphaCommerce`),
     true,
   );
   assert.equal(spec.viewKeys.has(JSON.stringify([hostId, "prj_mp"])), true);
@@ -66,14 +66,14 @@ test("computeHiddenPinnedProjects hides only projects with pinned workspaces and
   assert.equal(spec.safeDisplayNames.has("General"), false);
   assert.equal(spec.viewKeys.has(JSON.stringify([hostId, "prj_gen"])), false);
 
-  // ibkr-trader is unpinned, paseo-bot has 0 pinned -> stay visible
-  assert.equal(spec.safeDisplayNames.has("ibkr-trader"), false);
+  // quant-studio is unpinned, paseo-bot has 0 pinned -> stay visible
+  assert.equal(spec.safeDisplayNames.has("quant-studio"), false);
   assert.equal(spec.safeDisplayNames.has("paseo-bot"), false);
 
   // Git project matched via safeDisplayNames (viewKey is remote:...)
   assert.equal(
     shouldHideSidebarProjectGroup({
-      viewKey: "remote:github.com/shinelinxx/knowledgebase",
+      viewKey: "remote:github.com/demouser/knowledgebase",
       groupLabel: "KnowledgeBase",
       hasVisibleWorkspaceRow: false,
       spec,
@@ -84,8 +84,8 @@ test("computeHiddenPinnedProjects hides only projects with pinned workspaces and
   // Safety DOM guard: never hide if a visible unpinned workspace row is present
   assert.equal(
     shouldHideSidebarProjectGroup({
-      viewKey: `host:${hostId}:/Users/shinelin/Documents/MoneyPrinter`,
-      groupLabel: "MoneyPrinter",
+      viewKey: `host:${hostId}:/home/demo/Documents/AlphaCommerce`,
+      groupLabel: "AlphaCommerce",
       hasVisibleWorkspaceRow: true,
       spec,
     }),

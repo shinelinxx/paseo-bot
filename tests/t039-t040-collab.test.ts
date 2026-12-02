@@ -8,7 +8,6 @@ import type { PaseoApi } from "@getpaseo/client";
 import {
   AgentRequestCorrelationQueue,
   extractBotRequestIds,
-  formatBotRequestTag,
   stripBotRequestTags,
 } from "../server/bridge.ts";
 import { ProactiveEngine } from "../server/engine.ts";
@@ -135,7 +134,7 @@ test("T-040 (P1): concurrent WeChat + Desktop dispatches to same company Lead ke
   const firstDone = q.resolveForTurn({
     agentId: "lead_1",
     cwd: "/tmp/demo-co",
-    replyText: `桌面任务已上线 ${formatBotRequestTag(rDesktop.requestId)}`,
+    replyText: `桌面任务已上线 [BOT-REQ:${rDesktop.requestId}]`,
     consume: true,
   });
   assert.equal(firstDone.matched?.originChannel, "paseo");
@@ -145,7 +144,7 @@ test("T-040 (P1): concurrent WeChat + Desktop dispatches to same company Lead ke
   const secondDone = q.resolveForTurn({
     agentId: "lead_1",
     cwd: "/tmp/demo-co",
-    replyText: `微信任务已发布 ${formatBotRequestTag(rWechat.requestId)}`,
+    replyText: `微信任务已发布 [BOT-REQ:${rWechat.requestId}]`,
     consume: true,
   });
   assert.equal(secondDone.matched?.originChannel, "wechat");
@@ -260,7 +259,7 @@ test("T-040 (P1): concurrent WeChat + Desktop dispatches to same company Lead ke
         turnId: "t1",
         outcome: { kind: "completed" },
       },
-      { paseo: makeFakePaseo(`配置更新已完成上线 ${formatBotRequestTag(reqDesktop)}`) },
+      { paseo: makeFakePaseo(`配置更新已完成上线 [BOT-REQ:${reqDesktop}]`) },
     );
     await new Promise((r) => setTimeout(r, 25));
 
@@ -281,7 +280,7 @@ test("T-040 (P1): concurrent WeChat + Desktop dispatches to same company Lead ke
         turnId: "t1",
         outcome: { kind: "completed" },
       },
-      { paseo: makeFakePaseo(`权益核对已完成并发布 ${formatBotRequestTag(reqWechat)}`) },
+      { paseo: makeFakePaseo(`权益核对已完成并发布 [BOT-REQ:${reqWechat}]`) },
     );
     await new Promise((r) => setTimeout(r, 25));
 
@@ -368,7 +367,7 @@ test("T-040 (P1): target Lead mid-flight rotate inherits original WeChat originC
                   turnId: "t_rot",
                   item: {
                     type: "assistant_message",
-                    text: `架构升级已发版上线并验证通过 ${formatBotRequestTag(reqId)}`,
+                    text: `架构升级已发版上线并验证通过 [BOT-REQ:${reqId}]`,
                   },
                 },
               ],

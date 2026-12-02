@@ -24,8 +24,6 @@ import {
   type EventSensorKind,
   type EventSensorState,
   type FeedAction,
-  type FeedActionKind,
-  type FeedFeedback,
   type FeedItem,
   type FeedLevel,
   type InboundChannelMessageInput,
@@ -35,13 +33,9 @@ import {
   type ListChatMessagesOutput,
   type ListMemoryFactsInput,
   type ListMemoryFactsOutput,
-  type MissionDraft,
   type NativeScheduleItem,
   type NativeScheduleUpsertInput,
-  type PresetId,
-  type PresetInstallResult,
   type ResolvedBotSnapshot,
-  type RoutineSuggestion,
   type RoutingTier,
   type SendChatMessageInput,
   type SendChatMessageOutput,
@@ -57,10 +51,7 @@ import {
 } from "../shared/settings.ts";
 import {
   applyApprovalResolutionMutation,
-  applyFeedCurationMutation,
   cleanTaskTitle,
-  computeRoutineSuggestions,
-  draftMissionFromIntent,
   extractMemoryWorkspaceHints,
   extractSuggestedActionsFromMarkdown,
   formatImageSummaryTag,
@@ -71,19 +62,13 @@ import {
   pickBestCompanyCoordinatorCandidate,
   resolveWishSubmissionContent,
   routeDirectWishToSession,
-  routeFollowUpCandidate,
-  splitReplyIntoPreviewAndDetails,
   type RoutableAgentCandidate,
 } from "./intent.ts";
 import {
   parseInvalidModeError,
   pickCompatibleModeId,
 } from "./launch-mode.ts";
-import {
-  appendChiefAlertCard,
-  sendDesktopNotification,
-  upsertChiefApprovalCard,
-} from "./notify.ts";
+import { sendDesktopNotification } from "./notify.ts";
 import {
   buildButlerExecSystemPrompt,
   buildButlerL1SystemPrompt,
@@ -93,6 +78,7 @@ import {
 } from "./prompts.ts";
 import {
   AgentCardRegistry,
+  canonicalizePathSync,
   resolveAgentCardRouting,
   shouldAcceptL1SuggestedCwd,
   type AgentCardRoutingResult,
@@ -126,15 +112,16 @@ import {
   formatBotRequestDirective,
   humanizeTaskTitle,
   humanizeWorkerStatus,
+  isExplicitShortDecisionDirective,
   isProgressQueryCommand,
   parseExternalDecisionReply,
+  sanitizeDisplayTargetName,
   sanitizeProgressSnippet,
   stripBotRequestTags,
   summarizeTaskProgressSteps,
-  validateInboundImages,
-  verifyBearerToken,
   type PendingAgentRequest,
 } from "./bridge.ts";
+import { handleBotHttpRequest, type BotHttpServerHost } from "./http-server.ts";
 import {
   ApprovalLinkStore,
   SlidingWindowRateLimiter,
@@ -143,20 +130,25 @@ import {
   isApprovalLinkRenewRequest,
   normalizeApprovalPublicBaseUrl,
   parseStructuredDecisionOptions,
-  renderApprovalAlreadyDecidedHtml,
-  renderApprovalExpiredHtml,
-  renderApprovalNotFoundHtml,
-  renderApprovalPendingHtml,
 } from "./approval-links.ts";
 import {
   BUILTIN_SENSOR_ADAPTERS,
+  MAX_SENSOR_SEEN_IDS,
+  MAX_WEBHOOK_EMAIL_SNIPPET_CHARS,
+  WEBHOOK_SENSOR_READY_NOTE,
+  WEBHOOK_SENSOR_UNCONFIGURED_NOTE,
   applySensorWatermarkAndL0Filter,
+  buildForwardingConfirmationBubble,
   buildSensorProactiveBubbles,
+  classifyL0EmailNoise,
+  computeWebhookEmailId,
+  isEmailForwardingConfirmation,
   normalizeMuteRules,
   parseEmailTriageResponse,
   sanitizeSensorDiagnostic,
   type EventSensorAdapter,
   type SensorMailEvent,
+  type WebhookEmailIngestPayload,
 } from "./sensors.ts";
 import {
   buildConclusionSummary,
@@ -168,6 +160,7 @@ import {
   evaluateWorkerTurnForStream,
   extractAgentModelPair,
   extractInlineLinksFromMarkdown,
+  formatProactiveBubbleText,
   parseProfilePreferenceFromMemoryNote,
   resolveTierProviderChain,
   shouldPreferDirectCoordinatorHandoff,
@@ -491,6 +484,26 @@ export function resolveFriendlyProjectGroupName(input: {
   return "对应项目组";
 }
 
+/**
+ * T-064: Only formal AI Company / Project Lead sessions may attach implicit text-based
+ * `kind: "decision"` callbacks in `agent.turn.after`. Ad-hoc non-company tasks (`exec_*`,
+ * `wish_*`, `wrk_*`, `butler-general`, `butler-exec`, etc.) must NEVER mount implicit
+ * cross-turn decision callbacks (explicit `paseo_bot_request_approval` and real pending
+ * permissions remain unaffected).
+ */
+export function isEligibleForImplicitDecisionCallback(params: {
+  isCompanyLeadAgent: boolean;
+  agentLabels?: Record<string, string>;
+  workerId?: string;
+}): boolean {
+  if (params.agentLabels?.["paseo-bot/role"]) return false;
+  if (!params.isCompanyLeadAgent) return false;
+  if (params.workerId && /^(?:exec_|wish_|wrk_)/i.test(params.workerId)) {
+    return false;
+  }
+  return true;
+}
+
 const SYNTHETIC_TEST_SOURCE_AGENT_ID_RE =
   /^(?:lead-\d+|sub-lead(?:-\d+)?|hub-lead(?:-\d+)?|mock[-_][a-z0-9_-]+|fake[-_][a-z0-9_-]+|test[-_]agent(?:[-_][a-z0-9_-]+)?|dummy[-_][a-z0-9_-]+)$/i;
 
@@ -605,6 +618,7 @@ export class ProactiveEngine {
   private readonly inFlightTriggers = new Set<string>();
   private readonly pollingTriggers = new Set<string>();
   private readonly pollingSensors = new Set<string>();
+  private readonly pendingWebhookTriageTasks = new Set<Promise<void>>();
   private readonly sensorAdapters: ReadonlyMap<EventSensorKind, EventSensorAdapter>;
   private readonly sensorTriageRunner?: (prompt: string) => Promise<string>;
   private readonly memoryExtractorRunner?: (prompt: string) => Promise<string>;
@@ -736,21 +750,12 @@ export class ProactiveEngine {
   private cachedRoutableCandidates: RoutableAgentCandidate[] = [];
   private cachedRoutableAt = 0;
 
-  private suggestionsCacheKey = "";
-  private cachedSuggestions: RoutineSuggestion[] = [];
-
   private webhookServer: http.Server | null = null;
   private activeWebhookPort: number | null = null;
   private schedulerTimer: ReturnType<typeof setInterval> | null = null;
   private schedulerTickInFlight = false;
   private broadcastTimer: ReturnType<typeof setTimeout> | null = null;
   private l1PrewarmTimer: ReturnType<typeof setTimeout> | null = null;
-  private ensureChiefInFlight: Promise<{
-    agentId: string;
-    workspaceId: string | null;
-    created: boolean;
-    modelUsed?: string;
-  }> | null = null;
   private stopped = false;
 
   private cachedLoginPath: string | null = null;
@@ -850,26 +855,17 @@ export class ProactiveEngine {
           this.l1FallbackConfigKey = null;
           this.l1FallbackModelUsed = null;
         }
-        if (chiefConfigChanged) {
-          this.ensureChiefInFlight = null;
-        }
 
         const curState = this.store.get();
         const staleL1Id = l1ConfigChanged ? curState.l1AgentId : null;
         if (
           curState.runtimePaused !== null ||
-          (l1ConfigChanged && curState.l1AgentId !== null) ||
-          (chiefConfigChanged &&
-            (curState.chiefAgentId !== null || curState.chiefWorkspaceId !== null))
+          (l1ConfigChanged && curState.l1AgentId !== null)
         ) {
           await this.store.mutate((draft) => {
             draft.runtimePaused = null;
             if (l1ConfigChanged) {
               draft.l1AgentId = null;
-            }
-            if (chiefConfigChanged) {
-              draft.chiefAgentId = null;
-              draft.chiefWorkspaceId = null;
             }
           });
         }
@@ -1237,11 +1233,6 @@ export class ProactiveEngine {
               target.status = resolvedStatus;
               target.updatedAt = nowIso;
               mutated = true;
-              for (const f of draft.feed) {
-                if (f.agentId === agentId && f.inProgress) {
-                  f.inProgress = false;
-                }
-              }
               if (resolvedStatus === "failed") {
                 for (const m of draft.messages) {
                   if (this.isAckLinkedToAgent(m, agentId, workerId)) {
@@ -1373,21 +1364,28 @@ export class ProactiveEngine {
     const task = (async () => {
       try {
         const res = await paseo.workspaces.list();
+        const MAX_KNOWN_WORKSPACES = 64;
         const dirs: KnownWorkspace[] = [];
-        const seen = new Set<string>();
+        const seenIndex = new Map<string, number>();
         for (const ws of res.entries ?? []) {
           const rawDir = ws.projectRootPath || ws.workspaceDirectory;
           if (ws.archivingAt || ws.background || ws.internal || !rawDir) continue;
-          const norm = path.resolve(expandHomePath(rawDir));
-          if (seen.has(norm)) continue;
-          seen.add(norm);
-          const label =
+          const norm = canonicalizePathSync(expandHomePath(rawDir));
+          const customLabel =
             (ws.projectCustomName && ws.projectCustomName.trim()) ||
             (ws.projectDisplayName && ws.projectDisplayName.trim()) ||
-            path.basename(norm) ||
-            norm;
+            "";
+          const label = customLabel || path.basename(norm) || norm;
+          const existingIdx = seenIndex.get(norm);
+          if (existingIdx !== undefined) {
+            if (customLabel && dirs[existingIdx].label === path.basename(norm)) {
+              dirs[existingIdx] = { cwd: norm, label };
+            }
+            continue;
+          }
+          seenIndex.set(norm, dirs.length);
           dirs.push({ cwd: norm, label });
-          if (dirs.length >= 10) break;
+          if (dirs.length >= MAX_KNOWN_WORKSPACES) break;
         }
         const prevJson = JSON.stringify(this.cachedWorkspaceDirs);
         this.cachedWorkspaceDirs = dirs;
@@ -1414,7 +1412,7 @@ export class ProactiveEngine {
     const seen = new Set<string>();
     const add = (rawCwd?: string, customLabel?: string) => {
       if (!rawCwd?.trim()) return;
-      const norm = path.resolve(expandHomePath(rawCwd));
+      const norm = canonicalizePathSync(expandHomePath(rawCwd));
       if (seen.has(norm)) return;
       seen.add(norm);
       const label = customLabel?.trim() || path.basename(norm) || norm;
@@ -1431,23 +1429,7 @@ export class ProactiveEngine {
     for (const w of state.workers) {
       add(w.cwd);
     }
-    return out.slice(0, 8);
-  }
-
-  private getMemoizedSuggestions(
-    state: import("./storage").PersistedBotState,
-  ): RoutineSuggestion[] {
-    const activeMask = state.triggers
-      .filter((t) => t.enabled)
-      .map((t) => `${t.id}:${t.cwd}`)
-      .join(",");
-    const key = `${this.settings.homeCwd}|${state.workers.length}:${state.workers[0]?.id ?? ""}|${state.triggers.length}:${activeMask}|${state.dismissedSuggestionIds.join(",")}`;
-    if (key === this.suggestionsCacheKey) {
-      return this.cachedSuggestions;
-    }
-    this.suggestionsCacheKey = key;
-    this.cachedSuggestions = computeRoutineSuggestions(state, this.settings.homeCwd);
-    return this.cachedSuggestions;
+    return out.slice(0, 64);
   }
 
   async upsertNativeSchedule(input: NativeScheduleUpsertInput): Promise<NativeScheduleItem> {
@@ -1744,11 +1726,6 @@ export class ProactiveEngine {
         w.status = "archived";
         w.updatedAt = nowIso;
       }
-      for (const f of draft.feed) {
-        if (f.agentId === foundWorker.agentId && f.inProgress) {
-          f.inProgress = false;
-        }
-      }
     });
     await this.broadcastSnapshot();
     return { ok: true };
@@ -1860,11 +1837,6 @@ export class ProactiveEngine {
           stopReached = true;
         }
       }
-      if (!cleanUpTo) {
-        for (const f of draft.feed) {
-          if (f.unread) f.unread = false;
-        }
-      }
     });
     if (markedCount > 0 || !cleanUpTo) {
       await this.broadcastSnapshot();
@@ -1917,16 +1889,9 @@ export class ProactiveEngine {
   }
 
   private countUnreadItems(state: import("./storage.ts").PersistedBotState): number {
-    if (state.messages.length > 0) {
-      let count = 0;
-      for (const m of state.messages) {
-        if (m.unread && m.role !== "user") count += 1;
-      }
-      return count;
-    }
     let count = 0;
-    for (const f of state.feed) {
-      if (f.unread && f.level !== "silent") count += 1;
+    for (const m of state.messages) {
+      if (m.unread && m.role !== "user") count += 1;
     }
     return count;
   }
@@ -2100,7 +2065,7 @@ export class ProactiveEngine {
       feed: [],
       approvals: snapshotApprovals,
       workers: snapshotWorkers,
-      routineSuggestions: this.getMemoizedSuggestions(state),
+      routineSuggestions: [],
       knownWorkspaces: this.buildKnownWorkspaces(state),
       memoryContent,
       memoryPath: this.settings.memoryFilePath,
@@ -2340,492 +2305,7 @@ export class ProactiveEngine {
     req: http.IncomingMessage,
     res: http.ServerResponse,
   ): Promise<void> {
-    const sendJson = (code: number, payload: unknown) => {
-      if (res.headersSent) return;
-      res.statusCode = code;
-      res.setHeader("content-type", "application/json; charset=utf-8");
-      res.end(JSON.stringify(payload));
-    };
-
-    const rawUrl = req.url ?? "/";
-    let parsedUrl: URL;
-    try {
-      parsedUrl = new URL(rawUrl, "http://127.0.0.1");
-    } catch {
-      sendJson(400, { ok: false, error: "Invalid request URL" });
-      return;
-    }
-    if (parsedUrl.pathname === "/health") {
-      sendJson(200, { ok: true, plugin: "paseo-bot", paused: this.settings.globalPaused });
-      return;
-    }
-
-    // T-046 / ADR-015: Public 24h Magic Approval Link routes (/a/:token & /a/:token/decide)
-    if (parsedUrl.pathname.startsWith("/a/")) {
-      const sendHtml = (code: number, html: string) => {
-        if (res.headersSent) return;
-        res.statusCode = code;
-        res.setHeader("content-type", "text/html; charset=utf-8");
-        res.setHeader("cache-control", "no-store, no-cache, must-revalidate");
-        res.setHeader("x-content-type-options", "nosniff");
-        res.setHeader("x-frame-options", "DENY");
-        res.setHeader("referrer-policy", "no-referrer");
-        res.end(html);
-      };
-
-      const cfIp = typeof req.headers["cf-connecting-ip"] === "string" ? req.headers["cf-connecting-ip"].trim() : "";
-      const xff = typeof req.headers["x-forwarded-for"] === "string"
-        ? req.headers["x-forwarded-for"].split(",")[0]?.trim() ?? ""
-        : "";
-      const clientIp = cfIp || xff || req.socket?.remoteAddress || "unknown";
-      const rate = this.approvalRateLimiter.allow(clientIp);
-      if (!rate.allowed) {
-        if (rate.retryAfterSec) res.setHeader("retry-after", String(rate.retryAfterSec));
-        sendJson(429, { ok: false, error: "Too many requests, please retry shortly." });
-        return;
-      }
-
-      const method = (req.method ?? "GET").toUpperCase();
-      const getMatch = /^\/a\/([A-Za-z0-9_-]{20,128})\/?$/.exec(parsedUrl.pathname);
-      if (getMatch && method === "GET") {
-        // Strictly read-only GET: never mutates approval/link state
-        const token = getMatch[1];
-        const rec = await this.approvalLinks.getByToken(token);
-        if (!rec) {
-          sendHtml(404, renderApprovalNotFoundHtml());
-          return;
-        }
-        if (rec.status === "superseded" || (rec.status === "pending" && this.approvalLinks.isExpired(rec))) {
-          sendHtml(410, renderApprovalExpiredHtml(rec));
-          return;
-        }
-        if (rec.status !== "pending") {
-          sendHtml(200, renderApprovalAlreadyDecidedHtml(rec));
-          return;
-        }
-        const nonce = this.approvalLinks.issueNonce(token);
-        sendHtml(200, renderApprovalPendingHtml(rec, nonce, this.approvalLinkNowProvider()));
-        return;
-      }
-
-      const postMatch = /^\/a\/([A-Za-z0-9_-]{20,128})\/decide\/?$/.exec(parsedUrl.pathname);
-      if (postMatch && method === "POST") {
-        const token = postMatch[1];
-        const contentType = String(req.headers["content-type"] ?? "").toLowerCase();
-        if (!contentType.includes("application/json")) {
-          sendJson(415, { ok: false, error: "Content-Type must be application/json" });
-          return;
-        }
-
-        const maxDecideBytes = 32 * 1024;
-        const chunks: Buffer[] = [];
-        let totalBytes = 0;
-        for await (const chunk of req) {
-          const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
-          totalBytes += buf.length;
-          if (totalBytes > maxDecideBytes) {
-            res.setHeader("connection", "close");
-            sendJson(413, { ok: false, error: "Payload too large" });
-            req.resume();
-            return;
-          }
-          chunks.push(buf);
-        }
-
-        let body: Record<string, unknown>;
-        try {
-          const parsed = JSON.parse(Buffer.concat(chunks).toString("utf8")) as unknown;
-          if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
-            sendJson(400, { ok: false, error: "Invalid JSON payload" });
-            return;
-          }
-          body = parsed as Record<string, unknown>;
-        } catch {
-          sendJson(400, { ok: false, error: "Invalid JSON payload" });
-          return;
-        }
-
-        const nonce = typeof body.nonce === "string" ? body.nonce.trim() : "";
-        if (!this.approvalLinks.verifyAndConsumeNonce(token, nonce)) {
-          sendJson(403, { ok: false, error: "Invalid or expired page nonce. Please refresh the page." });
-          return;
-        }
-
-        const rawAction = typeof body.action === "string" ? body.action.trim().toLowerCase() : "";
-        if (rawAction !== "approve" && rawAction !== "reject" && rawAction !== "choose") {
-          sendJson(400, { ok: false, error: "action must be approve, reject, or choose" });
-          return;
-        }
-        const optionId = typeof body.optionId === "string" ? body.optionId.trim() : undefined;
-        const note = typeof body.note === "string" ? body.note.trim().slice(0, 500) : "";
-
-        const preRec = await this.approvalLinks.getByToken(token);
-        const chosenOpt =
-          rawAction === "choose" && preRec
-            ? preRec.options.find((o) => o.id.toLowerCase() === (optionId ?? "").toLowerCase())
-            : undefined;
-        const decisionText =
-          rawAction === "approve"
-            ? "批准执行"
-            : rawAction === "reject"
-              ? "已驳回 / 取消"
-              : chosenOpt
-                ? `选择 ${chosenOpt.label}`
-                : optionId
-                  ? `选${optionId}`
-                  : "已选择方案";
-
-        const claim = await this.approvalLinks.tryClaimDecision(token, {
-          action: rawAction,
-          optionId,
-          decisionText,
-          note: note || undefined,
-        });
-        if (!claim.ok) {
-          if (claim.reason === "not_found") {
-            sendJson(404, { ok: false, error: "Approval link not found" });
-          } else if (claim.reason === "expired" || claim.reason === "superseded") {
-            sendJson(410, {
-              ok: false,
-              error: "该审批链接已过期，请在外部聊天通道或 Paseo Bot 对话流中引用原消息回复「重新生成链接」。",
-            });
-          } else {
-            sendJson(409, {
-              ok: false,
-              error: `该审批已完成处理（结果：${claim.record?.decisionText || "已处理"}），无需重复提交。`,
-            });
-          }
-          return;
-        }
-
-        const rec = claim.record;
-        const state = await this.store.load();
-        const butlerName = this.getEffectiveButlerName(state);
-        const ackCtx = {
-          originChannel: "magic_link",
-          butlerName,
-          emitOutbound: true,
-        };
-
-        // Dispatch decision downstream based on kind
-        if (rec.kind === "approval" && rec.approvalId) {
-          const decisionVal = rawAction === "reject" ? "rejected" : "approved";
-          const noteLine = note
-            ? `Via magic_link (${decisionText}) · 批示：${note}`
-            : `Via magic_link (${decisionText})`;
-          const resolveRes = await this.resolveApproval({
-            id: rec.approvalId,
-            decision: decisionVal,
-            note: noteLine,
-          });
-          this.bridge.consumeDecisionCallback(rec.itemId);
-          this.bridge.consumeApprovalShortCode(rec.approvalId);
-          if (rec.agentId && this.paseo && !resolveRes.executionAgentId) {
-            const instruction =
-              decisionVal === "approved"
-                ? `[来自临时审批链接的老板确认]\n老板已确认「${rec.title}」（${decisionText}）${note ? `\n补充批示：${note}` : ""}\n请继续执行。`
-                : `[来自临时审批链接的老板驳回]\n老板已拒绝/取消「${rec.title}」${note ? `\n补充批示：${note}` : ""}\n请停止该操作。`;
-            await this.paseo.agents.ref(rec.agentId).send(instruction).catch(() => undefined);
-          }
-          const ackText =
-            decisionVal === "approved"
-              ? `已通过审批链接确认「${rec.title}」（${decisionText}）${note ? `，批示：${note}` : ""}，正在继续执行。`
-              : `已通过审批链接取消「${rec.title}」${note ? `，备注：${note}` : ""}。`;
-          await this.emitDecisionReplyAck(
-            ackText,
-            {
-              ...ackCtx,
-              approvalId: rec.approvalId,
-              workerNextStatus: decisionVal === "approved" ? "running" : "completed",
-            },
-            rec.agentId,
-          );
-          sendJson(200, { ok: true, status: rec.status, message: ackText });
-          return;
-        }
-
-        if (rec.kind === "decision" && rec.agentId) {
-          const directive =
-            rawAction === "reject"
-              ? `取消/中止当前方案${note ? `（补充批示：${note}）` : ""}`
-              : `${decisionText}${note ? `（补充批示：${note}）` : ""}`;
-          const forwarded = await this.forwardDecisionToDownstream(
-            rec.itemId,
-            rec.agentId,
-            rec.title,
-            directive,
-            ackCtx,
-          );
-          sendJson(200, { ok: true, status: rec.status, message: forwarded.replyText });
-          return;
-        }
-
-        if (rec.kind === "permission" && rec.agentId) {
-          this.bridge.consumeDecisionCallback(rec.itemId);
-          const instruction =
-            rawAction === "reject"
-              ? `[来自临时审批链接的老板拒绝]\n老板已取消「${rec.title}」的权限请求${note ? `\n备注：${note}` : ""}，请停止该操作。`
-              : `[来自临时审批链接的老板授权]\n老板已放行「${rec.title}」${note ? `\n批示：${note}` : ""}，请继续推进。`;
-          if (this.paseo) {
-            await this.paseo.agents.ref(rec.agentId).send(instruction).catch(() => undefined);
-          }
-          const ackText =
-            rawAction === "reject"
-              ? `已通过审批链接拒绝「${rec.title}」。`
-              : `已通过审批链接放行「${rec.title}」，下游正在继续执行。`;
-          await this.emitDecisionReplyAck(
-            ackText,
-            {
-              ...ackCtx,
-              workerNextStatus: rawAction === "reject" ? "completed" : "running",
-            },
-            rec.agentId,
-          );
-          sendJson(200, { ok: true, status: rec.status, message: ackText });
-          return;
-        }
-
-        sendJson(200, { ok: true, status: rec.status, message: `已记录决策：${decisionText}` });
-        return;
-      }
-
-      sendHtml(404, renderApprovalNotFoundHtml());
-      return;
-    }
-
-    if (parsedUrl.pathname === "/api/approval" && (req.method ?? "POST").toUpperCase() === "POST") {
-      if (
-        !verifyBearerToken(
-          typeof req.headers.authorization === "string" ? req.headers.authorization : undefined,
-          this.settings.channelBridgeInboundToken,
-        )
-      ) {
-        sendJson(401, { ok: false, error: "Unauthorized" });
-        return;
-      }
-
-      const maxApprovalBytes = 256 * 1024;
-      const chunks: Buffer[] = [];
-      let totalBytes = 0;
-      for await (const chunk of req) {
-        const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
-        totalBytes += buf.length;
-        if (totalBytes > maxApprovalBytes) {
-          res.setHeader("connection", "close");
-          sendJson(413, { ok: false, error: "Payload exceeds maximum allowed size" });
-          req.resume();
-          return;
-        }
-        chunks.push(buf);
-      }
-
-      let body: Record<string, unknown>;
-      try {
-        const parsed = JSON.parse(Buffer.concat(chunks).toString("utf8")) as unknown;
-        if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
-          sendJson(400, { ok: false, error: "Request body must be a JSON object" });
-          return;
-        }
-        body = parsed as Record<string, unknown>;
-      } catch {
-        sendJson(400, { ok: false, error: "Invalid JSON body" });
-        return;
-      }
-
-      const title = typeof body.title === "string" ? body.title.trim() : "";
-      const summary = typeof body.summary === "string" ? body.summary.trim() : "";
-      if (!title || !summary) {
-        sendJson(400, { ok: false, error: "title and summary are required" });
-        return;
-      }
-
-      const rawRisk = typeof body.riskLevel === "string" ? body.riskLevel.trim().toLowerCase() : "";
-      const riskLevel: ApprovalRisk =
-        rawRisk === "low" || rawRisk === "medium" || rawRisk === "high" ? rawRisk : "high";
-
-      const result = await this.createExternalApproval({
-        title,
-        summary,
-        riskLevel,
-        bypassQuietHours:
-          typeof body.bypassQuietHours === "boolean" ? body.bypassQuietHours : undefined,
-        targetAgentId:
-          typeof body.targetAgentId === "string" ? body.targetAgentId.trim() : undefined,
-        cwd: typeof body.cwd === "string" ? body.cwd.trim() : undefined,
-        suggestedAction:
-          typeof body.suggestedAction === "string" ? body.suggestedAction.trim() : undefined,
-      });
-      sendJson(201, result);
-      return;
-    }
-
-    if (parsedUrl.pathname === "/inbound" && (req.method ?? "POST").toUpperCase() === "POST") {
-      if (
-        !this.settings.channelBridgeEnabled ||
-        !verifyBearerToken(
-          typeof req.headers.authorization === "string" ? req.headers.authorization : undefined,
-          this.settings.channelBridgeInboundToken,
-        )
-      ) {
-        sendJson(401, { ok: false, error: "Unauthorized" });
-        return;
-      }
-
-      const maxInboundBytes = 46 * 1024 * 1024;
-      const chunks: Buffer[] = [];
-      let totalBytes = 0;
-      for await (const chunk of req) {
-        const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
-        totalBytes += buf.length;
-        if (totalBytes > maxInboundBytes) {
-          res.setHeader("connection", "close");
-          sendJson(413, { ok: false, error: "Payload exceeds maximum allowed size" });
-          req.resume();
-          return;
-        }
-        chunks.push(buf);
-      }
-
-      let body: Record<string, unknown>;
-      try {
-        const parsed = JSON.parse(Buffer.concat(chunks).toString("utf8")) as unknown;
-        if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
-          sendJson(400, { ok: false, error: "Request body must be a JSON object" });
-          return;
-        }
-        body = parsed as Record<string, unknown>;
-      } catch {
-        sendJson(400, { ok: false, error: "Invalid JSON body" });
-        return;
-      }
-
-      const channel = typeof body.channel === "string" ? body.channel.trim() : "";
-      if (!channel) {
-        sendJson(400, { ok: false, error: "channel is required" });
-        return;
-      }
-      const imgCheck = validateInboundImages(body.images);
-      if (!imgCheck.ok) {
-        sendJson(imgCheck.statusCode, { ok: false, error: imgCheck.error });
-        return;
-      }
-      const text = typeof body.text === "string" ? body.text : "";
-      if (!text.trim() && imgCheck.images.length === 0) {
-        sendJson(400, { ok: false, error: "text or at least one image is required" });
-        return;
-      }
-
-      const result = await this.handleInboundChannelMessage({
-        channel,
-        senderId: typeof body.senderId === "string" ? body.senderId : undefined,
-        senderName: typeof body.senderName === "string" ? body.senderName : undefined,
-        externalMessageId:
-          typeof body.externalMessageId === "string" ? body.externalMessageId : undefined,
-        replyToExternalId:
-          typeof body.replyToExternalId === "string" ? body.replyToExternalId : undefined,
-        text,
-        images: imgCheck.images.length > 0 ? (imgCheck.images as InboundChannelMessageInput["images"]) : undefined,
-      });
-      sendJson(202, result);
-      return;
-    }
-
-    if (parsedUrl.pathname === "/tidy" && (req.method ?? "POST").toUpperCase() === "POST") {
-      const secret = this.settings.webhookSecret.trim();
-      if (secret) {
-        const headerSecret =
-          String(req.headers["x-paseo-bot-secret"] ?? "").trim() ||
-          String(req.headers.authorization ?? "")
-            .replace(/^Bearer\s+/i, "")
-            .trim();
-        const expectedBuf = Buffer.from(secret, "utf8");
-        const actualBuf = Buffer.from(headerSecret, "utf8");
-        if (
-          expectedBuf.length !== actualBuf.length ||
-          !crypto.timingSafeEqual(expectedBuf, actualBuf)
-        ) {
-          sendJson(401, { ok: false, error: "Invalid webhook secret" });
-          return;
-        }
-      }
-      const modeParam = parsedUrl.searchParams.get("mode") === "apply" ? "apply" : "preview";
-      const result = await this.tidySessions({ mode: modeParam });
-      sendJson(result.ok ? 200 : 503, result);
-      return;
-    }
-
-    const match = /^\/hook\/([A-Za-z0-9_-]+)$/.exec(parsedUrl.pathname);
-    if (!match) {
-      sendJson(404, { ok: false, error: "Route not found. Use POST /hook/<webhookKey>" });
-      return;
-    }
-    const webhookKey = match[1];
-
-    const secret = this.settings.webhookSecret.trim();
-    if (secret) {
-      const headerSecret =
-        String(req.headers["x-paseo-bot-secret"] ?? "").trim() ||
-        String(req.headers.authorization ?? "")
-          .replace(/^Bearer\s+/i, "")
-          .trim();
-      const expectedBuf = Buffer.from(secret, "utf8");
-      const actualBuf = Buffer.from(headerSecret, "utf8");
-      if (
-        expectedBuf.length !== actualBuf.length ||
-        !crypto.timingSafeEqual(expectedBuf, actualBuf)
-      ) {
-        sendJson(401, { ok: false, error: "Invalid webhook secret" });
-        return;
-      }
-    }
-
-    if (this.settings.globalPaused) {
-      sendJson(503, { ok: false, error: "Paseo Bot triggers are currently paused" });
-      return;
-    }
-
-    const chunks: Buffer[] = [];
-    let totalBytes = 0;
-    for await (const chunk of req) {
-      const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
-      totalBytes += buf.length;
-      if (totalBytes > 256 * 1024) {
-        res.setHeader("connection", "close");
-        sendJson(413, { ok: false, error: "Payload exceeds 256 KiB limit" });
-        req.resume();
-        return;
-      }
-      chunks.push(buf);
-    }
-    const bodyText = Buffer.concat(chunks).toString("utf8").trim();
-    const querySummary = parsedUrl.search ? `Query: ${parsedUrl.search}` : "";
-    const detail = [bodyText, querySummary].filter(Boolean).join("\n") || "(empty webhook ping)";
-
-    const trigger = this.store
-      .get()
-      .triggers.find(
-        (t) => t.enabled && t.kind === "webhook" && t.webhookKey === webhookKey,
-      );
-    if (!trigger) {
-      sendJson(404, { ok: false, error: `No active webhook trigger for key '${webhookKey}'` });
-      return;
-    }
-
-    const matchRe = this.compileRegex(trigger.matchRegex);
-    if (matchRe && !matchRe.test(detail)) {
-      await this.store.mutateDeferred((draft) => {
-        draft.routingTelemetry.l0Hits += 1;
-      }, 15_000);
-      sendJson(200, { ok: true, filtered: true, reason: "Did not match regex" });
-      return;
-    }
-
-    void this.dispatchTrigger(trigger.id, {
-      reason: "webhook",
-      detail: `Inbound HTTP ${req.method ?? "POST"} /hook/${webhookKey}:\n${detail.slice(0, 6000)}`,
-    });
-
-    sendJson(202, { ok: true, queued: true, triggerId: trigger.id, name: trigger.name });
+    await handleBotHttpRequest(this as unknown as BotHttpServerHost, req, res);
   }
 
   private async tickScheduler(): Promise<void> {
@@ -2901,9 +2381,12 @@ export class ProactiveEngine {
       }
 
       // Poll enabled built-in event sensors (Gmail / QQ Email) via L0->L1 silent funnel
+      // T-065: Skip sensors configured in `mode === "webhook"` (strict zero-polling guarantee).
       const sensors = [...state.sensors];
       for (const sensor of sensors) {
-        if (!sensor.enabled || this.pollingSensors.has(sensor.id)) continue;
+        if (!sensor.enabled || sensor.mode === "webhook" || this.pollingSensors.has(sensor.id)) {
+          continue;
+        }
         const lastCheck = sensor.lastCheckedAt ? Date.parse(sensor.lastCheckedAt) : 0;
         if (!lastCheck || now - lastCheck >= sensor.pollIntervalSec * 1000) {
           void this.evaluateEventSensor(sensor.id).catch((err) => {
@@ -3363,72 +2846,6 @@ export class ProactiveEngine {
     return this.scoutTriggerMap.get(agentId);
   }
 
-  async draftMission(intent: string, cwd?: string): Promise<MissionDraft> {
-    const memoryContent = await this.store
-      .readMemory(this.settings.memoryFilePath)
-      .catch(() => "");
-    return draftMissionFromIntent(
-      intent,
-      cwd?.trim() || this.settings.homeCwd,
-      this.buildKnownWorkspaces(this.store.get()),
-      memoryContent,
-    );
-  }
-
-  async dismissSuggestion(suggestionId: string): Promise<{ ok: boolean }> {
-    const clean = suggestionId.trim();
-    if (!clean) return { ok: false };
-    await this.store.mutate((draft) => {
-      if (!draft.dismissedSuggestionIds.includes(clean)) {
-        draft.dismissedSuggestionIds.push(clean);
-      }
-    });
-    await this.broadcastSnapshot();
-    return { ok: true };
-  }
-
-  async curateFeed(input: {
-    feedId: string;
-    feedback: FeedFeedback;
-    ruleNote?: string;
-    muteTrigger?: boolean;
-  }): Promise<{ ok: boolean; updatedTriggerName?: string }> {
-    let targetFeed: FeedItem | undefined;
-    let updatedTriggerName: string | undefined;
-    let chiefId: string | null = null;
-    const cleanNote = input.ruleNote?.trim();
-
-    await this.store.mutate((draft) => {
-      chiefId = draft.chiefAgentId;
-      const mutated = applyFeedCurationMutation(draft, input);
-      targetFeed = mutated.targetFeed;
-      updatedTriggerName = mutated.updatedTriggerName;
-    });
-
-    if (!targetFeed) return { ok: false };
-
-    if (input.muteTrigger) {
-      await this.reconcileRuntime();
-    }
-
-    const memPath = this.settings.memoryFilePath;
-    if (input.feedback === "up") {
-      await this.store.appendMemoryNote(
-        memPath,
-        `[偏好记录] 用户认为「${targetFeed.title}」这类提醒有用${cleanNote ? `（备注：${cleanNote}）` : ""}，后续继续保留同类通知。`,
-      );
-    } else {
-      await this.store.appendMemoryNote(
-        memPath,
-        `[过滤规则] 针对「${targetFeed.title}」减少此类提醒${cleanNote ? `：${cleanNote}` : "（同类常规变化直接静默跳过）"}。`,
-      );
-    }
-
-    await appendChiefAlertCard(this.paseo, chiefId, targetFeed);
-    await this.broadcastSnapshot();
-    return { ok: true, updatedTriggerName };
-  }
-
   private async listRoutableAgentCandidates(): Promise<RoutableAgentCandidate[]> {
     if (!this.paseo) return [];
     const now = Date.now();
@@ -3453,8 +2870,8 @@ export class ProactiveEngine {
       wsMap.set(ws.id, { title: wsTitle, projectName });
       const rawDir = ws.projectRootPath || ws.workspaceDirectory;
       if (!ws.archivingAt && !ws.background && !ws.internal && rawDir) {
-        const norm = path.resolve(expandHomePath(rawDir));
-        if (!seenWsDirs.has(norm) && freshWsDirs.length < 10) {
+        const norm = canonicalizePathSync(expandHomePath(rawDir));
+        if (!seenWsDirs.has(norm) && freshWsDirs.length < 64) {
           seenWsDirs.add(norm);
           freshWsDirs.push({ cwd: norm, label: projectName || path.basename(norm) || norm });
         }
@@ -3573,9 +2990,10 @@ export class ProactiveEngine {
    * renames propagate immediately without waiting for stale agent labels.
    */
   private async resolveLatestWorkspaceTitle(
-    normCwd?: string,
+    rawNormCwd?: string,
     workspaceId?: string | null,
   ): Promise<string | undefined> {
+    const normCwd = rawNormCwd?.trim() ? canonicalizePathSync(expandHomePath(rawNormCwd)) : undefined;
     if (this.paseo?.workspaces?.list) {
       const now = Date.now();
       const cacheStale = now - this.cachedWorkspaceTitlesAt > 3_000;
@@ -3599,7 +3017,7 @@ export class ProactiveEngine {
             const rawDir = ws.projectRootPath || ws.workspaceDirectory;
             if (rawDir) {
               try {
-                byCwd.set(path.resolve(expandHomePath(rawDir)), title);
+                byCwd.set(canonicalizePathSync(expandHomePath(rawDir)), title);
               } catch {
                 // ignore malformed workspace path
               }
@@ -3622,7 +3040,7 @@ export class ProactiveEngine {
     if (normCwd) {
       const knownWs = this.buildKnownWorkspaces(this.store.get()).find((w) => {
         try {
-          return path.resolve(expandHomePath(w.cwd)) === normCwd;
+          return canonicalizePathSync(expandHomePath(w.cwd)) === normCwd;
         } catch {
           return false;
         }
@@ -3716,7 +3134,7 @@ export class ProactiveEngine {
     source: "company_roster" | "agent_labels";
   } | null> {
     if (!this.paseo || !targetCwd?.trim()) return null;
-    const normTargetCwd = path.resolve(expandHomePath(targetCwd));
+    const normTargetCwd = canonicalizePathSync(expandHomePath(targetCwd));
     if (!(await pathExists(normTargetCwd))) return null;
 
     const companyDir = path.join(normTargetCwd, ".company");
@@ -3802,7 +3220,7 @@ export class ProactiveEngine {
 
       const actualCwd =
         typeof refreshed.agent.cwd === "string" && refreshed.agent.cwd.trim()
-          ? path.resolve(expandHomePath(refreshed.agent.cwd))
+          ? canonicalizePathSync(expandHomePath(refreshed.agent.cwd))
           : normTargetCwd;
       if (actualCwd !== normTargetCwd) return null;
 
@@ -3865,271 +3283,130 @@ export class ProactiveEngine {
     return null;
   }
 
-  async executeFeedAction(input: {
-    feedId: string;
-    actionId?: string;
-    customKind?: FeedActionKind;
-    customPrompt?: string;
-    images?: WishImageAttachment[];
-    delayMinutes?: number;
-    fallbackProvider?: string;
-  }): Promise<{ ok: boolean; message: string; agentId?: string }> {
-    const state = await this.store.load();
-    const feedItem = state.feed.find((f) => f.id === input.feedId);
-    if (!feedItem) {
-      return { ok: false, message: "未找到对应的汇报卡片" };
-    }
+  private async emitProactiveStreamAndBridge(input: {
+    item: FeedItem;
+    notifyDesktop?: boolean;
+    skipStreamMessage?: boolean;
+    bypassQuietHours?: boolean;
+    originChannel?: string;
+    replyToExternalId?: string | null;
+    requireStreamEmitForBridge?: boolean;
+    logApprovalDeliveryFailure?: boolean;
+    beforeMutate?: (draft: import("./storage.ts").PersistedBotState) => void;
+  }): Promise<FeedItem> {
+    const { item } = input;
+    let butlerNameForNotify = "Paseo Bot";
+    let emittedMessageId: string | undefined;
+    let emittedText = "";
 
-    const matchedAction = input.actionId
-      ? feedItem.actions.find((a) => a.id === input.actionId)
-      : undefined;
-
-    const kind: FeedActionKind =
-      matchedAction?.kind ?? input.customKind ?? (input.delayMinutes ? "snooze" : "wish");
-    const targetCwd = expandHomePath(matchedAction?.cwd || this.settings.homeCwd);
-    const nowIso = new Date().toISOString();
-    const attachedImages = normalizeAgentImages(input.images);
-
-    if (kind === "snooze" || kind === "self_wake") {
-      const delay = matchedAction?.delayMinutes ?? input.delayMinutes ?? 120;
-      const onceAt = new Date(Date.now() + Math.round(delay * 60_000)).toISOString();
-      const followUp =
-        matchedAction?.prompt ||
-        input.customPrompt?.trim() ||
-        `再次检查此前暂缓事项「${feedItem.title}」：\n${feedItem.summary}\n若仍需处理请提醒用户，若已解决则无需提醒。`;
-
-      await this.upsertTrigger({
-        name: `稍后提醒 · ${feedItem.title.slice(0, 18)}`,
-        description: `Snoozed follow-up from feed ${feedItem.id}`,
-        kind: "self_wake",
-        governance: "notify",
-        executionTarget: "scout_helper",
-        cwd: targetCwd,
-        prompt: followUp,
-        onceAt,
-        maxRuns: 1,
-        cooldownSec: 0,
-      });
-
-      let updatedFeed: FeedItem | undefined;
-      await this.store.mutate((draft) => {
-        const found = draft.feed.find((f) => f.id === input.feedId);
-        if (!found) return;
-        found.snoozedUntil = onceAt;
-        found.unread = false;
-        if (matchedAction) {
-          const act = found.actions.find((a) => a.id === matchedAction.id);
-          if (act) act.executedAt = nowIso;
-        }
-        updatedFeed = { ...found };
-      });
-      if (updatedFeed) {
-        void appendChiefAlertCard(this.paseo, state.chiefAgentId, updatedFeed).catch(
-          () => undefined,
-        );
-      }
-      await this.broadcastSnapshot();
-      const hrs = delay >= 60 && delay % 60 === 0 ? `${delay / 60} 小时` : `${delay} 分钟`;
-      return { ok: true, message: `已设置 ${hrs} 后再提醒` };
-    }
-
-    const fullReference = feedItem.details || feedItem.summary;
-    const rawCustomPrompt = input.customPrompt?.trim() || "";
-    const promptText =
-      matchedAction?.prompt ||
-      rawCustomPrompt ||
-      (attachedImages.length > 0
-        ? `请结合附带的图片继续跟进这项内容：「${feedItem.title}」`
-        : `请继续跟进这项内容：「${feedItem.title}」`);
-    const summaryWithImages =
-      attachedImages.length > 0
-        ? `${rawCustomPrompt || promptText}\n\n${formatImageSummaryTag(attachedImages.length)}`
-        : promptText;
-
-    let launchedAgentId: string | undefined;
-    let continuedSameOriginSession = false;
-    let inheritedModel: string | undefined;
-    let routedExternalTarget:
-      | { agentId: string; title: string; cwd: string; workspaceId?: string; provider?: string }
-      | undefined;
-
-    if (kind === "delegate") {
-      const worker = await this.delegateTask({
-        title: matchedAction?.label || `跟进 · ${cleanTaskTitle(feedItem.title).slice(0, 18)}`,
-        cwd: targetCwd,
-        prompt: `${promptText}\n\n--- 背景参考 ---\n${fullReference.slice(0, 6000)}`,
-        images: attachedImages.length > 0 ? attachedImages : undefined,
-        provider: input.fallbackProvider,
-        isolation: "local",
-        notifyChiefOnFinish: true,
-      });
-      launchedAgentId = worker.agentId;
-    } else if (this.paseo) {
-      const candidates = await this.listRoutableAgentCandidates();
-      const route = routeFollowUpCandidate({
-        followUpPrompt: promptText,
-        cardMarkdown: fullReference,
-        fallbackAgentId: feedItem.agentId,
-        explicitTargetAgentHint: matchedAction?.targetAgentId,
-        candidates,
-      });
-
-      const targetId = route?.agentId || feedItem.agentId;
-      if (targetId) {
-        const handle = this.paseo.agents.ref(targetId);
-        const refreshed = await handle.refresh().catch(() => null);
-        if (refreshed && !refreshed.agent.archivedAt) {
-          const routedAway = Boolean(
-            route?.routedAwayFromOrigin ||
-              (feedItem.agentId && targetId !== feedItem.agentId) ||
-              (!feedItem.agentId && route),
-          );
-          const payload = routedAway
-            ? `[来自 Paseo Bot 汇总卡片的跟进指令]\n${promptText}`
-            : promptText;
-          // Preserve the located session's original model — do not override it
-          await handle.send(
-            payload,
-            attachedImages.length > 0 ? { images: attachedImages } : undefined,
-          );
-          launchedAgentId = targetId;
-          inheritedModel = formatAgentModelPair(refreshed.agent);
-          if (routedAway) {
-            routedExternalTarget = {
-              agentId: targetId,
-              title:
-                route?.title ||
-                (typeof (refreshed.agent as { title?: unknown }).title === "string"
-                  ? ((refreshed.agent as { title: string }).title || targetId.slice(0, 8))
-                  : targetId.slice(0, 8)),
-              cwd: route?.cwd || refreshed.agent.cwd || targetCwd,
-              workspaceId: route?.workspaceId ?? refreshed.agent.workspaceId,
-              provider: inheritedModel,
-            };
-          } else {
-            continuedSameOriginSession = true;
-          }
-        }
-      }
-    }
-
-    if (!launchedAgentId) {
-      const baseTitle = cleanTaskTitle(feedItem.title).slice(0, 22);
-      const res = await this.submitWish({
-        wish: rawCustomPrompt || promptText,
-        images: input.images,
-        cwd: targetCwd,
-        provider: input.fallbackProvider,
-        titleOverride: matchedAction?.label || `跟进 · ${baseTitle}`,
-        extraContext: fullReference.slice(0, 6000),
-        skipDirectSessionRouting: true,
-        asyncLaunch: true,
-      });
-      launchedAgentId = res.agentId;
-    }
-
-    let updatedFeed: FeedItem | undefined;
     await this.store.mutate((draft) => {
-      const idx = draft.feed.findIndex((f) => f.id === input.feedId);
-      if (idx === -1) return;
-      const found = draft.feed[idx];
-      found.unread = false;
-      if (matchedAction) {
-        const act = found.actions.find((a) => a.id === matchedAction.id);
-        if (act) act.executedAt = nowIso;
+      input.beforeMutate?.(draft);
+      butlerNameForNotify = this.getEffectiveButlerName(draft);
+
+      if (item.level === "silent") {
+        draft.routingTelemetry.l0Hits += 1;
+        return;
+      }
+      if (input.skipStreamMessage || item.inProgress) {
+        return;
+      }
+      if (item.agentId && this.chatManagedAgentRuns.has(item.agentId)) {
+        return;
       }
 
-      if (routedExternalTarget) {
-        // Preserve the multi-session summary card intact while tracking the routed session separately!
-        const cleanRoutedTitle = cleanTaskTitle(routedExternalTarget.title).slice(0, 28);
-        found.routedAgentId = routedExternalTarget.agentId;
-        found.routedAgentTitle = cleanRoutedTitle;
-
-        const existingTargetCardIdx = draft.feed.findIndex(
-          (f) => f.id !== found.id && f.agentId === routedExternalTarget!.agentId && f.inProgress,
-        );
-        if (existingTargetCardIdx === -1) {
-          draft.feed.unshift({
-            id: createShortId("feed"),
-            createdAt: nowIso,
-            level: "worker_update",
-            title: `正在续接：${cleanRoutedTitle}`,
-            summary: summaryWithImages,
-            actions: [],
-            inProgress: true,
-            agentId: routedExternalTarget.agentId,
-            workspaceId: routedExternalTarget.workspaceId,
-            unread: false,
-          });
-        }
-
-        const existingWorker = draft.workers.find(
-          (w) => w.agentId === routedExternalTarget!.agentId,
-        );
-        if (existingWorker) {
-          existingWorker.status = "running";
-          existingWorker.updatedAt = nowIso;
-        } else {
-          draft.workers.unshift({
-            id: createShortId("wish"),
-            agentId: routedExternalTarget.agentId,
-            workspaceId: routedExternalTarget.workspaceId,
-            title: cleanRoutedTitle || "续接会话",
-            cwd: routedExternalTarget.cwd,
-            provider: routedExternalTarget.provider || this.settings.chiefProvider,
-            isolation: "local",
-            status: "running",
-            goal: promptText.slice(0, 1000),
-            notifyChiefOnFinish: false,
-            createdAt: nowIso,
-            updatedAt: nowIso,
-          });
-        }
-      } else if (continuedSameOriginSession && launchedAgentId) {
-        found.inProgress = true;
-        found.createdAt = nowIso;
-        draft.feed.splice(idx, 1);
-        draft.feed.unshift(found);
-
-        const existingWorker = draft.workers.find((w) => w.agentId === launchedAgentId);
-        if (existingWorker) {
-          existingWorker.status = "running";
-          existingWorker.updatedAt = nowIso;
-        } else {
-          draft.workers.unshift({
-            id: createShortId("wish"),
-            agentId: launchedAgentId,
-            workspaceId: found.workspaceId,
-            title: cleanTaskTitle(found.title).slice(0, 28) || "继续追问",
-            cwd: targetCwd,
-            provider: inheritedModel || this.settings.chiefProvider,
-            isolation: "local",
-            status: "running",
-            goal: promptText.slice(0, 1000),
-            notifyChiefOnFinish: false,
-            createdAt: nowIso,
-            updatedAt: nowIso,
-          });
-        }
-      }
-      updatedFeed = { ...found };
-    });
-    if (updatedFeed) {
-      void appendChiefAlertCard(this.paseo, state.chiefAgentId, updatedFeed).catch(
-        () => undefined,
+      const cleanShortTitle = cleanTaskTitle(item.title);
+      const cleanText = stripWorkOrderPrefix(item.summary) || cleanShortTitle;
+      const rawLinks = extractInlineLinksFromMarkdown(
+        `${item.summary}\n${item.details ?? ""}`,
       );
-    }
+      const inlineLinks = item.agentId
+        ? ensureAgentJumpLink(rawLinks, item.agentId, cleanShortTitle || item.title)
+        : rawLinks;
+      const isApproval = item.level === "approval_required";
+      emittedMessageId = createShortId("msg");
+      emittedText = cleanText;
+      draft.messages.push({
+        id: emittedMessageId,
+        createdAt: item.createdAt,
+        role: "assistant",
+        kind: isApproval ? "approval" : "proactive",
+        text: cleanText,
+        details: item.details,
+        images: [],
+        links: inlineLinks,
+        quickActions: isApproval ? [] : (item.actions ?? []).slice(0, 2),
+        status: item.level === "error" ? "error" : "done",
+        approvalId: item.approvalId,
+        triggerId: item.triggerId,
+        triggerName: item.triggerName,
+        agentId: item.agentId,
+        workspaceId: item.workspaceId,
+        unread: Boolean(item.unread),
+      });
+    });
+
     await this.broadcastSnapshot();
-    const modelSuffix = inheritedModel ? `（沿用原模型 ${inheritedModel}）` : "";
-    return {
-      ok: true,
-      message: routedExternalTarget
-        ? `已路由至会话「${cleanTaskTitle(routedExternalTarget.title).slice(0, 22)}」${modelSuffix}`
-        : continuedSameOriginSession
-          ? `已在原会话继续跟进${modelSuffix}`
-          : `已开始跟进：${matchedAction?.label || "继续处理"}`,
-      agentId: launchedAgentId,
-    };
+
+    if (input.notifyDesktop && item.level !== "silent") {
+      void sendDesktopNotification({
+        enabled: this.settings.desktopNotify,
+        title: `${butlerNameForNotify} · ${cleanTaskTitle(item.title)}`,
+        subtitle: item.triggerName,
+        body: stripWorkOrderPrefix(item.summary),
+      });
+    }
+
+    const shouldSendBridge =
+      item.level !== "silent" &&
+      !item.inProgress &&
+      (!input.requireStreamEmitForBridge || Boolean(emittedMessageId));
+    if (shouldSendBridge) {
+      const bridgeEvent = item.level === "approval_required" ? "approval" : "proactive";
+      const originMeta = item.agentId ? this.agentOriginMap.get(item.agentId) : undefined;
+      void this.bridge
+        .enqueueOutbound({
+          event: bridgeEvent,
+          messageId: input.requireStreamEmitForBridge ? (emittedMessageId ?? item.id) : item.id,
+          createdAt: item.createdAt,
+          butlerName: butlerNameForNotify,
+          text: input.requireStreamEmitForBridge ? emittedText : stripWorkOrderPrefix(item.summary),
+          details: item.details,
+          status: item.level === "error" ? "error" : "done",
+          sourceKind: item.triggerId || item.level,
+          triggerId: item.triggerId,
+          triggerName: item.triggerName,
+          originChannel: input.originChannel || originMeta?.originChannel || "paseo",
+          replyToExternalId:
+            input.replyToExternalId !== undefined
+              ? input.replyToExternalId
+              : (originMeta?.replyToExternalId ?? null),
+          approvalId: item.approvalId ?? null,
+          bypassQuietHours: input.bypassQuietHours,
+        })
+        .then((res) => {
+          if (
+            input.logApprovalDeliveryFailure &&
+            bridgeEvent === "approval" &&
+            !res.dispatched &&
+            !res.queued &&
+            res.skippedReason !== "disabled" &&
+            res.skippedReason !== "stopped"
+          ) {
+            console.error(
+              `[paseo-bot] approval outbound NOT delivered (approval=${item.approvalId ?? "none"}, msg=${item.id}, reason=${res.skippedReason ?? "delivery_failed"})`,
+            );
+          }
+        })
+        .catch((err) => {
+          if (input.logApprovalDeliveryFailure) {
+            console.error(
+              `[paseo-bot] pushFeed outbound error (${bridgeEvent}, msg=${item.id}, approval=${item.approvalId ?? "none"}):`,
+              err instanceof Error ? err.message : String(err),
+            );
+          }
+        });
+    }
+    return item;
   }
 
   async pushFeed(input: {
@@ -4169,134 +3446,16 @@ export class ProactiveEngine {
       workspaceId: input.workspaceId,
       unread: input.unread ?? (input.level !== "silent" && !input.inProgress),
     };
-
-    let chiefId: string | null = null;
-    let butlerNameForNotify = "Paseo Bot";
-    await this.store.mutate((draft) => {
-      input.beforeMutate?.(draft);
-      draft.feed.unshift(item);
-      chiefId = draft.chiefAgentId;
-      butlerNameForNotify = this.getEffectiveButlerName(draft);
-
-      if (input.level === "silent") {
-        // Silent checks NEVER pollute single-stream messages
-        draft.routingTelemetry.l0Hits += 1;
-        return;
-      }
-
-      if (input.skipStreamMessage || input.inProgress) {
-        return;
-      }
-      if (input.agentId && this.chatManagedAgentRuns.has(input.agentId)) {
-        return;
-      }
-
-      const cleanText = stripWorkOrderPrefix(item.summary) || cleanTaskTitle(item.title);
-      const rawInlineLinks = extractInlineLinksFromMarkdown(
-        `${item.summary}\n${item.details ?? ""}`,
-      );
-      // ISS-009: Guarantee origin session jump link on every feed-pushed message with agentId
-      const inlineLinks = item.agentId
-        ? ensureAgentJumpLink(rawInlineLinks, item.agentId, item.title)
-        : rawInlineLinks;
-      if (input.level === "approval_required") {
-        draft.messages.push({
-          id: createShortId("msg"),
-          createdAt: item.createdAt,
-          role: "assistant",
-          kind: "approval",
-          text: cleanText,
-          details: item.details,
-          images: [],
-          links: inlineLinks,
-          quickActions: [],
-          status: "done",
-          approvalId: item.approvalId,
-          triggerId: item.triggerId,
-          triggerName: item.triggerName,
-          agentId: item.agentId,
-          workspaceId: item.workspaceId,
-          unread: Boolean(item.unread),
-        });
-      } else {
-        draft.messages.push({
-          id: createShortId("msg"),
-          createdAt: item.createdAt,
-          role: "assistant",
-          kind: "proactive",
-          text: cleanText,
-          details: item.details,
-          images: [],
-          links: inlineLinks,
-          quickActions: (item.actions ?? []).slice(0, 2),
-          status: input.level === "error" ? "error" : "done",
-          approvalId: item.approvalId,
-          triggerId: item.triggerId,
-          triggerName: item.triggerName,
-          agentId: item.agentId,
-          workspaceId: item.workspaceId,
-          unread: Boolean(item.unread),
-        });
-      }
+    return this.emitProactiveStreamAndBridge({
+      item,
+      notifyDesktop: input.notifyDesktop,
+      skipStreamMessage: input.skipStreamMessage,
+      bypassQuietHours: input.bypassQuietHours,
+      originChannel: input.originChannel,
+      replyToExternalId: input.replyToExternalId,
+      logApprovalDeliveryFailure: true,
+      beforeMutate: input.beforeMutate,
     });
-    await this.broadcastSnapshot();
-
-    if (input.notifyDesktop && input.level !== "silent") {
-      void sendDesktopNotification({
-        enabled: this.settings.desktopNotify,
-        title: `${butlerNameForNotify} · ${cleanTaskTitle(item.title)}`,
-        subtitle: item.triggerName,
-        body: stripWorkOrderPrefix(item.summary),
-      });
-    }
-    if (input.appendChiefTimeline !== false && input.level !== "silent") {
-      await appendChiefAlertCard(this.paseo, chiefId, item);
-    }
-
-    if (input.level !== "silent" && !input.inProgress) {
-      const bridgeEvent = input.level === "approval_required" ? "approval" : "proactive";
-      const originMeta = item.agentId ? this.agentOriginMap.get(item.agentId) : undefined;
-      void this.bridge
-        .enqueueOutbound({
-          event: bridgeEvent,
-          messageId: item.id,
-          createdAt: item.createdAt,
-          butlerName: butlerNameForNotify,
-          text: stripWorkOrderPrefix(item.summary),
-          details: item.details,
-          status: input.level === "error" ? "error" : "done",
-          sourceKind: item.triggerId || input.level,
-          triggerId: item.triggerId,
-          triggerName: item.triggerName,
-          originChannel: input.originChannel || originMeta?.originChannel || "paseo",
-          replyToExternalId:
-            input.replyToExternalId !== undefined
-              ? input.replyToExternalId
-              : (originMeta?.replyToExternalId ?? null),
-          approvalId: item.approvalId ?? null,
-          bypassQuietHours: input.bypassQuietHours,
-        })
-        .then((res) => {
-          if (
-            bridgeEvent === "approval" &&
-            !res.dispatched &&
-            !res.queued &&
-            res.skippedReason !== "disabled" &&
-            res.skippedReason !== "stopped"
-          ) {
-            console.error(
-              `[paseo-bot] approval outbound NOT delivered (approval=${item.approvalId ?? "none"}, msg=${item.id}, reason=${res.skippedReason ?? "delivery_failed"})`,
-            );
-          }
-        })
-        .catch((err) => {
-          console.error(
-            `[paseo-bot] pushFeed outbound error (${bridgeEvent}, msg=${item.id}, approval=${item.approvalId ?? "none"}):`,
-            err instanceof Error ? err.message : String(err),
-          );
-        });
-    }
-    return item;
   }
 
   async upsertAgentFeedCard(input: {
@@ -4315,136 +3474,129 @@ export class ProactiveEngine {
     replyToExternalId?: string | null;
     beforeMutate?: (draft: import("./storage.ts").PersistedBotState) => void;
   }): Promise<FeedItem> {
-    const nowIso = new Date().toISOString();
-    let finalItem!: FeedItem;
-    let chiefId: string | null = null;
-    let butlerNameForNotify = "Paseo Bot";
-    let emittedMessageId: string | undefined;
-    let emittedText = "";
-
-    await this.store.mutate((draft) => {
-      input.beforeMutate?.(draft);
-      chiefId = draft.chiefAgentId;
-      butlerNameForNotify = this.getEffectiveButlerName(draft);
-
-      // Find an in-progress or initial 'wish' card for this same agentId to update in place
-      const existingIdx = draft.feed.findIndex(
-        (f) => f.agentId === input.agentId && (f.inProgress || f.level === "wish"),
-      );
-
-      if (existingIdx >= 0) {
-        const target = draft.feed[existingIdx];
-        target.createdAt = nowIso;
-        target.level = input.level;
-        target.title = input.title;
-        target.summary = input.summary;
-        target.details = input.details;
-        if (input.actions !== undefined) {
-          target.actions = input.actions;
-        }
-        target.snoozedUntil = undefined;
-        target.inProgress = false;
-        target.unread = input.level !== "silent";
-        if (input.workspaceId) target.workspaceId = input.workspaceId;
-        draft.feed.splice(existingIdx, 1);
-        draft.feed.unshift(target);
-        finalItem = { ...target };
-      } else {
-        const created: FeedItem = {
-          id: createShortId("feed"),
-          createdAt: nowIso,
-          level: input.level,
-          title: input.title,
-          summary: input.summary,
-          details: input.details,
-          actions: input.actions ?? [],
-          inProgress: false,
-          agentId: input.agentId,
-          workspaceId: input.workspaceId,
-          unread: input.level !== "silent",
-        };
-        draft.feed.unshift(created);
-        finalItem = { ...created };
-      }
-
-      if (input.level === "silent") {
-        draft.routingTelemetry.l0Hits += 1;
-        return;
-      }
-
-      if (input.skipStreamMessage || this.chatManagedAgentRuns.has(input.agentId)) {
-        return;
-      }
-
-      const cleanShortTitle = cleanTaskTitle(finalItem.title);
-      const cleanText = stripWorkOrderPrefix(finalItem.summary) || cleanShortTitle;
-      const rawLinks = extractInlineLinksFromMarkdown(
-        `${finalItem.summary}\n${finalItem.details ?? ""}`,
-      );
-      const inlineLinks = ensureAgentJumpLink(
-        rawLinks,
-        input.agentId,
-        cleanShortTitle,
-      );
-      emittedMessageId = createShortId("msg");
-      emittedText = cleanText;
-      draft.messages.push({
-        id: emittedMessageId,
-        createdAt: nowIso,
-        role: "assistant",
-        kind: input.level === "approval_required" ? "approval" : "proactive",
-        text: cleanText,
-        details: finalItem.details,
-        images: [],
-        links: inlineLinks,
-        quickActions: (finalItem.actions ?? []).slice(0, 2),
-        status: input.level === "error" ? "error" : "done",
-        agentId: input.agentId,
-        workspaceId: input.workspaceId,
-        unread: Boolean(finalItem.unread),
-      });
+    const item: FeedItem = {
+      id: createShortId("feed"),
+      createdAt: new Date().toISOString(),
+      level: input.level,
+      title: input.title,
+      summary: input.summary,
+      details: input.details,
+      actions: input.actions ?? [],
+      inProgress: false,
+      agentId: input.agentId,
+      workspaceId: input.workspaceId,
+      unread: input.level !== "silent",
+    };
+    return this.emitProactiveStreamAndBridge({
+      item,
+      notifyDesktop: input.notifyDesktop,
+      skipStreamMessage: input.skipStreamMessage,
+      bypassQuietHours: input.bypassQuietHours,
+      originChannel: input.originChannel,
+      replyToExternalId: input.replyToExternalId,
+      requireStreamEmitForBridge: true,
+      beforeMutate: input.beforeMutate,
     });
+  }
 
-    await this.broadcastSnapshot();
+  private buildCoordinatorDispatchPrompt(input: {
+    header: string;
+    bodyBlocks: Array<string | undefined>;
+    reqId: string;
+    separator?: "\n" | "\n\n";
+  }): string {
+    const misrouteDirective =
+      `[误路由直转] 如确认本请求不属于本项目职责，请勿只回复文字建议，先调 \`paseo_bot_list_projects\` 定位目标项目并直接调用 \`paseo_bot_handoff_to_project_lead\` 改派。`;
+    const sep = input.separator ?? "\n\n";
+    return [
+      input.header,
+      ...input.bodyBlocks,
+      misrouteDirective,
+      formatBotRequestDirective(input.reqId),
+      DECISION_CALLBACK_CONTRACT,
+    ]
+      .filter((part): part is string => Boolean(part))
+      .join(sep);
+  }
 
-    if (input.notifyDesktop && input.level !== "silent") {
-      void sendDesktopNotification({
-        enabled: this.settings.desktopNotify,
-        title: `${butlerNameForNotify} · ${cleanTaskTitle(finalItem.title)}`,
-        subtitle: finalItem.triggerName,
-        body: stripWorkOrderPrefix(finalItem.summary),
+  private async emitPendingDecisionCard(input: {
+    agentId: string;
+    workspaceId?: string;
+    taskTitle: string;
+    sourceGroup: string;
+    rawReply: string;
+    shortSummaryMaxChars?: number;
+    originChannel?: string;
+    replyToExternalId?: string | null;
+    beforeMutate?: (
+      draft: import("./storage.ts").PersistedBotState,
+      shortSummary: string,
+    ) => void;
+  }): Promise<void> {
+    const originChannel = input.originChannel || "paseo";
+    const replyToExternalId = input.replyToExternalId ?? null;
+    const cb = this.bridge.registerDecisionCallback({
+      id: createShortId("dec"),
+      kind: "decision",
+      agentId: input.agentId,
+      taskTitle: input.taskTitle,
+      originChannel,
+      replyToExternalId,
+    });
+    let decisionSummary = buildPendingDecisionSummary(input.rawReply, cb.code, {
+      fallbackTitle: input.taskTitle,
+    });
+    const shortSummary = buildConclusionSummary(
+      input.rawReply,
+      input.taskTitle,
+      input.shortSummaryMaxChars ?? 260,
+    ).text;
+    const publicBaseUrl = normalizeApprovalPublicBaseUrl(this.settings.approvalPublicBaseUrl);
+    if (publicBaseUrl) {
+      const extractedOpts = extractDecisionOptions(input.rawReply);
+      const structuredOpts = parseStructuredDecisionOptions(extractedOpts.options);
+      const linkRec = await this.approvalLinks.createLink({
+        itemId: cb.id,
+        kind: "decision",
+        shortCode: cb.code,
+        title: input.taskTitle,
+        sourceGroup: input.sourceGroup,
+        riskLevel: "medium",
+        summary: shortSummary,
+        details: input.rawReply,
+        options: structuredOpts,
+        agentId: input.agentId,
+        originChannel,
       });
+      const linkUrl = buildApprovalMagicLinkUrl(publicBaseUrl, linkRec.token);
+      if (linkUrl) {
+        decisionSummary = buildMagicLinkApprovalPushText({
+          sourceGroup: input.sourceGroup,
+          title: input.taskTitle,
+          linkUrl,
+          shortCode: cb.code,
+          options: structuredOpts,
+          fallbackSummary: input.rawReply,
+          kind: "decision",
+        });
+      }
     }
-    if (input.appendChiefTimeline !== false && input.level !== "silent") {
-      await appendChiefAlertCard(this.paseo, chiefId, finalItem);
-    }
-
-    if (emittedMessageId && input.level !== "silent") {
-      const bridgeEvent = input.level === "approval_required" ? "approval" : "proactive";
-      const originMeta = this.agentOriginMap.get(input.agentId);
-      void this.bridge
-        .enqueueOutbound({
-          event: bridgeEvent,
-          messageId: emittedMessageId,
-          createdAt: nowIso,
-          butlerName: butlerNameForNotify,
-          text: emittedText,
-          details: finalItem.details,
-          status: input.level === "error" ? "error" : "done",
-          sourceKind: finalItem.triggerId || input.level,
-          triggerId: finalItem.triggerId,
-          triggerName: finalItem.triggerName,
-          originChannel: input.originChannel || originMeta?.originChannel || "paseo",
-          replyToExternalId:
-            input.replyToExternalId !== undefined
-              ? input.replyToExternalId
-              : (originMeta?.replyToExternalId ?? null),
-          approvalId: finalItem.approvalId ?? null,
-          bypassQuietHours: input.bypassQuietHours,
-        })
-        .catch(() => undefined);
-    }
-    return finalItem;
+    await this.pushFeed({
+      level: "notify",
+      title: `待你拍板：${input.taskTitle}`,
+      summary: decisionSummary,
+      details: input.rawReply,
+      agentId: input.agentId,
+      workspaceId: input.workspaceId,
+      notifyDesktop: true,
+      appendChiefTimeline: true,
+      bypassQuietHours: true,
+      originChannel,
+      replyToExternalId,
+      beforeMutate: input.beforeMutate
+        ? (draft) => input.beforeMutate!(draft, shortSummary)
+        : undefined,
+    });
   }
 
   async createApproval(input: {
@@ -4575,11 +3727,9 @@ export class ProactiveEngine {
       bypassQuietHours: input.bypassQuietHours,
       beforeMutate: (draft) => {
         draft.approvals.unshift(approval);
-        chiefId = draft.chiefAgentId;
       },
     });
 
-    await upsertChiefApprovalCard(this.paseo, chiefId, approval);
     this.recentApprovalDedup.set(dedupKey, { approval, at: nowMs });
     if (this.recentApprovalDedup.size > 120) {
       const oldest = this.recentApprovalDedup.keys().next().value;
@@ -4758,14 +3908,6 @@ export class ProactiveEngine {
           const tidySummaryMsgId = createShortId("msg");
           const tidySummaryNowIso = new Date().toISOString();
           await this.store.mutate((draft) => {
-            for (const f of draft.feed) {
-              if (f.approvalId === input.id) {
-                f.title = `已完成：${target!.title}`;
-                f.summary = summaryLine;
-                if (detailLines) f.details = detailLines;
-                f.unread = false;
-              }
-            }
             for (const m of draft.messages) {
               if (m.approvalId === input.id) {
                 m.unread = false;
@@ -4787,7 +3929,6 @@ export class ProactiveEngine {
               unread: false,
             });
           });
-          await upsertChiefApprovalCard(this.paseo, chiefId, target);
           await this.broadcastSnapshot();
           this.emitBridgeAssistantReply({
             messageId: tidySummaryMsgId,
@@ -4825,569 +3966,8 @@ export class ProactiveEngine {
       });
     }
 
-    await upsertChiefApprovalCard(this.paseo, chiefId, target);
     await this.broadcastSnapshot();
     return { ok: true, executionAgentId, promotedTriggerName };
-  }
-
-  private buildChiefConfigKey(): string {
-    return [
-      this.settings.chiefProvider.trim(),
-      this.settings.chiefModeId.trim(),
-      this.settings.homeCwd.trim(),
-    ].join("|");
-  }
-
-  async ensureChiefBot(opts?: {
-    reset?: boolean;
-    provider?: string;
-  }): Promise<{
-    agentId: string;
-    workspaceId: string | null;
-    created: boolean;
-    modelUsed?: string;
-  }> {
-    const requestedProvider = opts?.provider?.trim() || "";
-    const hasDifferentProviderOverride =
-      Boolean(requestedProvider) &&
-      requestedProvider.toLowerCase() !== this.settings.chiefProvider.trim().toLowerCase();
-    if (this.ensureChiefInFlight && !opts?.reset && !hasDifferentProviderOverride) {
-      return this.ensureChiefInFlight;
-    }
-    const task = this.ensureChiefBotInternal(opts);
-    if (!opts?.reset && !hasDifferentProviderOverride) {
-      this.ensureChiefInFlight = task;
-    }
-    try {
-      return await task;
-    } finally {
-      if (this.ensureChiefInFlight === task) {
-        this.ensureChiefInFlight = null;
-      }
-    }
-  }
-
-  private async ensureChiefBotInternal(opts?: {
-    reset?: boolean;
-    provider?: string;
-  }): Promise<{
-    agentId: string;
-    workspaceId: string | null;
-    created: boolean;
-    modelUsed?: string;
-  }> {
-    if (!this.paseo) {
-      throw new Error("Paseo daemon connection is not initialized yet");
-    }
-
-    const chiefConfigKey = this.buildChiefConfigKey();
-    const requestedProvider = opts?.provider?.trim() || "";
-    const hasDifferentProviderOverride =
-      Boolean(requestedProvider) &&
-      requestedProvider.toLowerCase() !== this.settings.chiefProvider.trim().toLowerCase();
-
-    const expandedHome = expandHomePath(this.settings.homeCwd);
-    const homeCwd = (await pathExists(expandedHome)) ? expandedHome : os.homedir();
-    const launch = await this.resolveLaunchConfig(
-      requestedProvider || this.settings.chiefProvider,
-      this.settings.chiefModeId,
-      homeCwd,
-    );
-
-    const state = await this.store.load();
-    if (!opts?.reset && !hasDifferentProviderOverride && state.chiefAgentId) {
-      const handle = this.paseo.agents.ref(state.chiefAgentId);
-      const refreshed = await handle.refresh().catch(() => null);
-      if (
-        refreshed &&
-        !refreshed.agent.archivedAt &&
-        refreshed.agent.status !== "error" &&
-        refreshed.agent.status !== "closed" &&
-        this.buildChiefConfigKey() === chiefConfigKey &&
-        doesAgentMatchExpectedConfig(refreshed.agent, {
-          providerModel: launch.provider,
-          cwd: homeCwd,
-        })
-      ) {
-        if (
-          refreshed.agent.workspaceId !== state.chiefWorkspaceId &&
-          this.buildChiefConfigKey() === chiefConfigKey
-        ) {
-          await this.store.mutate((draft) => {
-            if (draft.chiefAgentId === refreshed.agent.id) {
-              draft.chiefWorkspaceId = refreshed.agent.workspaceId ?? null;
-            }
-          });
-          await this.broadcastSnapshot();
-        }
-        return {
-          agentId: refreshed.agent.id,
-          workspaceId: refreshed.agent.workspaceId ?? null,
-          created: false,
-          modelUsed: formatAgentModelPair(refreshed.agent) || launch.provider,
-        };
-      }
-    }
-
-    const workspace = await this.paseo.workspaces.open(homeCwd);
-
-    const chief = await this.createAgentWithModeFallback(
-      workspace,
-      {
-        config: {
-          provider: launch.provider,
-          modeId: launch.modeId,
-          systemPrompt: [
-            "You are Paseo Bot, the user's high-EQ Chief-of-Staff coordinator inside Paseo (synthesizing Poke's zero-admin conversational brevity, ChatGPT Pulse's curated briefings, Meta Muse's 3-layer status clarity, OpenAI Dots' staging gates, and Grok Bot's proactive routines).",
-            "Core Principles:",
-            "1. Zero-Admin Intent: The user speaks in high-level wishes and natural feedback. You translate them into persistent triggers (`paseo_bot_create_trigger`), scheduled self-wakes (`paseo_bot_self_wake`), or asynchronous worker delegations (`paseo_bot_delegate_task`) without asking the user to configure raw parameters.",
-            "2. Actionable Pokes over Logs: When calling `paseo_bot_report_outcome` with `level: 'notify'`, lead with a sharp conclusion in `summary`, put deeper evidence in `details`, and attach 1-2 helpful one-tap follow-up buttons in `actions`.",
-            "3. Living Memory & Calibration: Keep user preferences, noise boundaries, and active goals updated in `MEMORY.md` using `paseo_bot_memory_read` and `paseo_bot_memory_write`.",
-            "4. Zero-Token Efficiency: Prefer `poll_command` (SHA-256 diff gate) or `file_watch` triggers so unchanged routine checks consume zero tokens.",
-            "5. Sentinel Staging Gate: Never send external emails/messages, spend money, or make destructive changes directly — call `paseo_bot_request_approval` with `payloadPreview` (exact draft/command/diff) so the user can inspect, tweak, or promote trust.",
-          ].join("\n"),
-        },
-        title: "Paseo Bot",
-        background: true,
-        labels: {
-          "paseo-bot/role": "chief",
-        },
-      },
-      { preferredModeId: this.settings.chiefModeId, cwd: homeCwd },
-    );
-
-    const workspaceId = chief.workspaceId ?? workspace.id;
-    const shouldPersistDefaultChief =
-      !hasDifferentProviderOverride &&
-      this.buildChiefConfigKey() === chiefConfigKey &&
-      (!requestedProvider ||
-        requestedProvider.toLowerCase() === this.settings.chiefProvider.trim().toLowerCase());
-    if (shouldPersistDefaultChief) {
-      await this.store.mutate((draft) => {
-        draft.chiefAgentId = chief.id;
-        draft.chiefWorkspaceId = workspaceId;
-      });
-      await this.broadcastSnapshot();
-    }
-
-    return { agentId: chief.id, workspaceId, created: true, modelUsed: launch.provider };
-  }
-
-  async submitWish(input: {
-    wish: string;
-    images?: WishImageAttachment[];
-    cwd?: string;
-    provider?: string;
-    titleOverride?: string;
-    extraContext?: string;
-    skipDirectSessionRouting?: boolean;
-    skipStreamMessage?: boolean;
-    asyncLaunch?: boolean;
-  }): Promise<{
-    agentId: string;
-    workspaceId: string | null;
-    feedId?: string;
-    pendingLaunch?: boolean;
-    reusedSession?: boolean;
-    sessionTitle?: string;
-    modelUsed?: string;
-  }> {
-    if (!this.paseo) {
-      throw new Error("Paseo daemon connection is not initialized yet");
-    }
-
-    const paseo = this.paseo;
-    const {
-      cleanWish,
-      attachedImages,
-      effectiveWishText,
-      feedSummaryText,
-      baseLabel,
-    } = resolveWishSubmissionContent({
-      wish: input.wish,
-      images: input.images,
-      titleOverride: input.titleOverride,
-    });
-    if (!cleanWish && attachedImages.length === 0) {
-      throw new Error("Wish text or at least one image is required");
-    }
-
-    if (!input.skipStreamMessage) {
-      const safeImages = (input.images ?? []).map((img) => ({
-        mimeType: img.mimeType,
-        ...(img.name ? { name: img.name } : {}),
-      }));
-      await this.store.mutate((draft) => {
-        draft.messages.push({
-          id: createShortId("msg"),
-          createdAt: new Date().toISOString(),
-          role: "user",
-          kind: "chat",
-          text: cleanWish || formatImageSummaryTag(attachedImages.length),
-          images: safeImages,
-          links: [],
-          quickActions: [],
-          status: "done",
-          unread: false,
-        });
-      });
-    }
-
-    // If the wish explicitly locates an existing session (by session ID / conversation:// / quoted workspace),
-    // continue directly in that session and preserve its original model.
-    // Fast regex pre-check skips expensive agents.list() + workspaces.list() IPCs on normal wishes.
-    if (!input.skipDirectSessionRouting && cleanWish && hasDirectSessionReferenceHint(cleanWish)) {
-      const candidates = await this.listRoutableAgentCandidates();
-      const directRoute = routeDirectWishToSession({ wish: cleanWish, candidates });
-      if (directRoute) {
-        const handle = paseo.agents.ref(directRoute.agentId);
-        const refreshed = await handle.refresh().catch(() => null);
-        if (refreshed && !refreshed.agent.archivedAt) {
-          const actualModel = formatAgentModelPair(refreshed.agent);
-          const sessionTitle = cleanTaskTitle(directRoute.title).slice(0, 28) || directRoute.agentId.slice(0, 8);
-          await handle.send(
-            `[来自 Paseo Bot 对话框的续接指令]\n${effectiveWishText}`,
-            attachedImages.length > 0 ? { images: attachedImages } : undefined,
-          );
-          const nowIso = new Date().toISOString();
-          const wsId = directRoute.workspaceId ?? refreshed.agent.workspaceId ?? null;
-          const feedItem = await this.pushFeed({
-            level: "worker_update",
-            title: `正在续接：${sessionTitle}`,
-            summary: feedSummaryText,
-            inProgress: true,
-            unread: false,
-            agentId: directRoute.agentId,
-            workspaceId: wsId ?? undefined,
-            notifyDesktop: false,
-            appendChiefTimeline: false,
-            beforeMutate: (draft) => {
-              const existingWorker = draft.workers.find((w) => w.agentId === directRoute.agentId);
-              if (existingWorker) {
-                existingWorker.status = "running";
-                existingWorker.updatedAt = nowIso;
-                if (actualModel) existingWorker.provider = actualModel;
-              } else {
-                draft.workers.unshift({
-                  id: createShortId("wish"),
-                  agentId: directRoute.agentId,
-                  workspaceId: wsId ?? undefined,
-                  title: sessionTitle,
-                  cwd: directRoute.cwd || refreshed.agent.cwd || expandHomePath(this.settings.homeCwd),
-                  provider: actualModel || this.settings.chiefProvider,
-                  isolation: "local",
-                  status: "running",
-                  goal: feedSummaryText.slice(0, 1000),
-                  notifyChiefOnFinish: false,
-                  createdAt: nowIso,
-                  updatedAt: nowIso,
-                });
-              }
-            },
-          });
-          return {
-            agentId: directRoute.agentId,
-            workspaceId: wsId,
-            feedId: feedItem.id,
-            reusedSession: true,
-            sessionTitle,
-            modelUsed: actualModel,
-          };
-        }
-      }
-    }
-
-    const contextNote = input.cwd ? `\n(Submitted from workspace directory: ${input.cwd})` : "";
-    const refBlock = input.extraContext
-      ? `\n\n--- Reference Context ---\n${input.extraContext}`
-      : "";
-    const wishPrompt = [
-      `[User Task / Goal]`,
-      effectiveWishText + contextNote + refBlock,
-      ``,
-      `Execution Guidelines:`,
-      `- If this requires ongoing monitoring or scheduled checks, configure or update a rule via \`paseo_bot_create_trigger\` or \`paseo_bot_self_wake\`.`,
-      `- If it requires work in another workspace/worktree, handle it directly or delegate via \`paseo_bot_delegate_task\`.`,
-      `- If it establishes a long-term preference or filter, save it in \`MEMORY.md\` via \`paseo_bot_memory_write\`.`,
-      `- When presenting findings that include 1-3 concrete follow-up decisions or optional actions for the user, call \`paseo_bot_report_outcome\` (\`level: "notify"\`) with a concise \`summary\`, full \`details\` (if long), and 1-3 one-tap \`actions\` buttons so the user can click instead of typing.`,
-    ].join("\n");
-
-    if (this.settings.wishSessionMode === "shared_chief") {
-      const ensured = await this.ensureChiefBot({ provider: input.provider });
-      const feedItem = await this.pushFeed({
-        level: "wish",
-        title: `正在处理：${baseLabel}`,
-        summary: feedSummaryText,
-        inProgress: true,
-        unread: false,
-        agentId: ensured.agentId,
-        workspaceId: ensured.workspaceId ?? undefined,
-        notifyDesktop: false,
-        appendChiefTimeline: false,
-      });
-      await paseo.agents
-        .ref(ensured.agentId)
-        .send(wishPrompt, attachedImages.length > 0 ? { images: attachedImages } : undefined);
-      return {
-        agentId: ensured.agentId,
-        workspaceId: ensured.workspaceId,
-        feedId: feedItem.id,
-        reusedSession: !ensured.created,
-        sessionTitle: "Paseo Bot",
-        modelUsed: ensured.modelUsed,
-      };
-    }
-
-    // Default ("per_wish"): spawn a clean, parallel dedicated session per wish while sharing global memory & triggers
-    const expandedInputCwd = input.cwd ? expandHomePath(input.cwd) : "";
-    const memoryContent = !expandedInputCwd
-      ? await this.store.readMemory(this.settings.memoryFilePath).catch(() => "")
-      : "";
-    const inferredCwd = !expandedInputCwd
-      ? inferWorkspaceAndWatchPath(
-          effectiveWishText,
-          this.settings.homeCwd,
-          this.buildKnownWorkspaces(this.store.get()),
-          memoryContent,
-        ).cwd
-      : "";
-    const expandedHomeCwd = expandHomePath(this.settings.homeCwd);
-    const targetCwd =
-      expandedInputCwd && (await pathExists(expandedInputCwd))
-        ? expandedInputCwd
-        : inferredCwd && (await pathExists(inferredCwd))
-          ? inferredCwd
-          : (await pathExists(expandedHomeCwd))
-            ? expandedHomeCwd
-            : os.homedir();
-
-    if (
-      !input.skipDirectSessionRouting &&
-      shouldPreferDirectCoordinatorHandoff(effectiveWishText) &&
-      path.resolve(targetCwd) !== path.resolve(expandedHomeCwd)
-    ) {
-      const coordinator = await this.resolveCompanyCoordinator(targetCwd);
-      if (coordinator) {
-        const coordPrompt = [
-          `[来自 Paseo Bot 的项目任务指派]`,
-          effectiveWishText + contextNote + refBlock,
-        ].join("\n");
-        await paseo.agents
-          .ref(coordinator.agentId)
-          .send(coordPrompt, attachedImages.length > 0 ? { images: attachedImages } : undefined);
-        const nowIso = new Date().toISOString();
-        const groupName = coordinator.projectGroupName;
-        const feedItem = await this.pushFeed({
-          level: "worker_update",
-          title: `已交给 ${groupName}：${baseLabel}`,
-          summary: feedSummaryText,
-          inProgress: true,
-          unread: false,
-          agentId: coordinator.agentId,
-          workspaceId: coordinator.workspaceId ?? undefined,
-          notifyDesktop: false,
-          appendChiefTimeline: false,
-          beforeMutate: (draft) => {
-            this.upsertCoordinatorWorkerDraft(draft, {
-              agentId: coordinator.agentId,
-              workspaceId: coordinator.workspaceId ?? undefined,
-              title: groupName,
-              cwd: coordinator.cwd,
-              provider: coordinator.modelUsed || this.settings.chiefProvider,
-              goal: feedSummaryText,
-              notifyChiefOnFinish: false,
-              nowIso,
-              idPrefix: "coord",
-            });
-          },
-        });
-        return {
-          agentId: coordinator.agentId,
-          workspaceId: coordinator.workspaceId,
-          feedId: feedItem.id,
-          reusedSession: true,
-          sessionTitle: groupName,
-          modelUsed: coordinator.modelUsed,
-        };
-      }
-    }
-
-    const preferredProvider = input.provider?.trim() || this.settings.chiefProvider;
-    const wishWorkerId = createShortId("wish");
-    const isCrossWorkspaceWish = isCrossWorkspaceSchedule(targetCwd, this.settings.homeCwd);
-    const systemPrompt = isCrossWorkspaceWish
-      ? undefined
-      : [
-          "You are Paseo Bot handling a dedicated background task thread.",
-          "You share persistent memory (`MEMORY.md`) and automatic rules (`paseo_bot_*`) across all threads.",
-          "Never send external emails/messages, spend money, or make destructive changes without calling `paseo_bot_request_approval` with `payloadPreview`.",
-        ].join("\n");
-
-    if (input.asyncLaunch) {
-      const optimisticModel = this.resolveLaunchConfigFromCache(
-        preferredProvider,
-        this.settings.chiefModeId,
-        targetCwd,
-      ).provider;
-      const feedItem = await this.pushFeed({
-        level: "wish",
-        title: `正在处理：${baseLabel}`,
-        summary: feedSummaryText,
-        inProgress: true,
-        unread: false,
-        notifyDesktop: false,
-        appendChiefTimeline: false,
-      });
-
-      // Spawn the workspace & agent asynchronously so the UI submit RPC returns immediately.
-      void (async () => {
-        try {
-          const [workspace, launch] = await Promise.all([
-            paseo.workspaces.open(targetCwd),
-            this.resolveLaunchConfig(preferredProvider, this.settings.chiefModeId, targetCwd),
-          ]);
-          if (this.stopped) return;
-
-          const wishAgent = await this.createAgentWithModeFallback(
-            workspace,
-            {
-              config: {
-                provider: launch.provider,
-                modeId: launch.modeId,
-                systemPrompt,
-              },
-              title: baseLabel,
-              prompt: wishPrompt,
-              ...(attachedImages.length > 0 ? { images: attachedImages } : {}),
-              background: true,
-              labels: {
-                "paseo-bot/role": "chief",
-                "paseo-bot/wish-id": wishWorkerId,
-              },
-            },
-            { preferredModeId: this.settings.chiefModeId, cwd: targetCwd },
-          );
-
-          const workspaceId = wishAgent.workspaceId ?? workspace.id;
-          const nowIso = new Date().toISOString();
-          const record: DelegatedWorker = {
-            id: wishWorkerId,
-            agentId: wishAgent.id,
-            workspaceId,
-            title: baseLabel,
-            cwd: targetCwd,
-            provider: launch.provider,
-            isolation: "local",
-            status: "running",
-            goal: feedSummaryText.slice(0, 1000),
-            notifyChiefOnFinish: false,
-            createdAt: nowIso,
-            updatedAt: nowIso,
-          };
-
-          await this.store.mutate((draft) => {
-            if (!draft.workers.some((w) => w.id === wishWorkerId || w.agentId === wishAgent.id)) {
-              draft.workers.unshift(record);
-            }
-            const card = draft.feed.find((f) => f.id === feedItem.id);
-            if (card) {
-              card.agentId = wishAgent.id;
-              card.workspaceId = workspaceId;
-            }
-          });
-          await this.broadcastSnapshot();
-        } catch (err) {
-          const msg = err instanceof Error ? err.message : String(err);
-          await this.store.mutate((draft) => {
-            const card = draft.feed.find((f) => f.id === feedItem.id);
-            if (card) {
-              card.level = "error";
-              card.title = `启动失败：${baseLabel}`;
-              card.summary = `${feedSummaryText}\n\n启动失败：${msg}`;
-              card.inProgress = false;
-              card.unread = true;
-            }
-          });
-          await this.broadcastSnapshot();
-        }
-      })();
-
-      return {
-        agentId: "",
-        workspaceId: null,
-        feedId: feedItem.id,
-        pendingLaunch: true,
-        reusedSession: false,
-        sessionTitle: baseLabel,
-        modelUsed: optimisticModel,
-      };
-    }
-
-    const [workspace, launch] = await Promise.all([
-      paseo.workspaces.open(targetCwd),
-      this.resolveLaunchConfig(preferredProvider, this.settings.chiefModeId, targetCwd),
-    ]);
-
-    const wishAgent = await this.createAgentWithModeFallback(
-      workspace,
-      {
-        config: {
-          provider: launch.provider,
-          modeId: launch.modeId,
-          systemPrompt,
-        },
-        title: baseLabel,
-        prompt: wishPrompt,
-        ...(attachedImages.length > 0 ? { images: attachedImages } : {}),
-        background: true,
-        labels: {
-          "paseo-bot/role": "chief",
-          "paseo-bot/wish-id": wishWorkerId,
-        },
-      },
-      { preferredModeId: this.settings.chiefModeId, cwd: targetCwd },
-    );
-
-    const workspaceId = wishAgent.workspaceId ?? workspace.id;
-    const nowIso = new Date().toISOString();
-    const record: DelegatedWorker = {
-      id: wishWorkerId,
-      agentId: wishAgent.id,
-      workspaceId,
-      title: baseLabel,
-      cwd: targetCwd,
-      provider: launch.provider,
-      isolation: "local",
-      status: "running",
-      goal: feedSummaryText.slice(0, 1000),
-      notifyChiefOnFinish: false,
-      createdAt: nowIso,
-      updatedAt: nowIso,
-    };
-
-    const feedItem = await this.pushFeed({
-      level: "wish",
-      title: `正在处理：${baseLabel}`,
-      summary: feedSummaryText,
-      inProgress: true,
-      unread: false,
-      agentId: wishAgent.id,
-      workspaceId,
-      notifyDesktop: false,
-      appendChiefTimeline: false,
-      beforeMutate: (draft) => {
-        draft.workers.unshift(record);
-      },
-    });
-
-    return {
-      agentId: wishAgent.id,
-      workspaceId,
-      feedId: feedItem.id,
-      reusedSession: false,
-      sessionTitle: baseLabel,
-      modelUsed: launch.provider,
-    };
   }
 
   private async launchTieredAgentWithFallback(params: {
@@ -5720,7 +4300,7 @@ export class ProactiveEngine {
   ): Promise<string> {
     const expandedExplicit = explicitCwd?.trim() ? expandHomePath(explicitCwd.trim()) : "";
     if (expandedExplicit && (await pathExists(expandedExplicit))) {
-      return expandedExplicit;
+      return canonicalizePathSync(expandedExplicit);
     }
     const inferred = intentText
       ? inferWorkspaceAndWatchPath(
@@ -5731,11 +4311,11 @@ export class ProactiveEngine {
         ).cwd
       : "";
     if (inferred && (await pathExists(inferred))) {
-      return inferred;
+      return canonicalizePathSync(inferred);
     }
     const expandedHome = expandHomePath(this.settings.homeCwd);
     if (await pathExists(expandedHome)) {
-      return expandedHome;
+      return canonicalizePathSync(expandedHome);
     }
     return os.homedir();
   }
@@ -5951,12 +4531,12 @@ export class ProactiveEngine {
           params.brief,
           memoryContent,
         );
-        const normHome = path.resolve(expandHomePath(this.settings.homeCwd));
+        const normHome = canonicalizePathSync(expandHomePath(this.settings.homeCwd));
 
         // T-051: Verify L1-guessed workspace cwd against `.company/agent-card.json` (and negativeTags).
         // If L1 guessed an unrelated company workspace when the user did not mention it, fall back to
         // `normHome` (resident `butler-general`) instead of misrouting directly to that company Lead.
-        if (params.cwdFromL1 && path.resolve(targetCwd) !== normHome) {
+        if (params.cwdFromL1 && canonicalizePathSync(targetCwd) !== normHome) {
           const knownWs = this.buildKnownWorkspaces(state);
           const memCwds = memoryContent
             ? extractMemoryWorkspaceHints(memoryContent).map((h) => h.cwd)
@@ -5985,7 +4565,7 @@ export class ProactiveEngine {
           this.paseo &&
           !params.providerOverride &&
           shouldPreferDirectCoordinatorHandoff(params.brief) &&
-          path.resolve(targetCwd) !== normHome
+          canonicalizePathSync(targetCwd) !== normHome
         ) {
           const coordinator = await this.resolveCompanyCoordinator(targetCwd);
           if (coordinator) {
@@ -5998,15 +4578,11 @@ export class ProactiveEngine {
               rerouteCount: 0,
               visitedCwds: [coordinator.cwd],
             });
-            const coordPrompt = [
-              `[来自 Paseo Bot 对话流的项目任务指派]`,
-              recentConvBlock,
-              `[当前任务说明]\n${params.brief}`,
-              `[误路由直转] 如确认本请求不属于本项目职责，请勿只回复文字建议，先调 \`paseo_bot_list_projects\` 定位目标项目并直接调用 \`paseo_bot_handoff_to_project_lead\` 改派。`,
-              `${formatBotRequestDirective(reqId)}\n${DECISION_CALLBACK_CONTRACT}`,
-            ]
-              .filter(Boolean)
-              .join("\n\n");
+            const coordPrompt = this.buildCoordinatorDispatchPrompt({
+              header: `[来自 Paseo Bot 对话流的项目任务指派]`,
+              bodyBlocks: [recentConvBlock, `[当前任务说明]\n${params.brief}`],
+              reqId,
+            });
             await this.paseo.agents.ref(coordinator.agentId).send(
               coordPrompt,
               params.attachedImages && params.attachedImages.length > 0
@@ -6133,7 +4709,7 @@ export class ProactiveEngine {
         const isGeneralL2Inquiry =
           params.targetTier === "L2" &&
           !params.providerOverride &&
-          path.resolve(targetCwd) === normHome;
+          canonicalizePathSync(targetCwd) === normHome;
 
         let launched: {
           handle: ReturnType<PaseoApi["agents"]["ref"]>;
@@ -6606,13 +5182,13 @@ export class ProactiveEngine {
     const knownWorkspaces = this.buildKnownWorkspaces(state);
     const memoryHints = memoryContent ? extractMemoryWorkspaceHints(memoryContent) : [];
     const candidates = this.paseo ? await this.listRoutableAgentCandidates().catch(() => []) : [];
-    const normHome = path.resolve(expandHomePath(this.settings.homeCwd));
+    const normHome = canonicalizePathSync(expandHomePath(this.settings.homeCwd));
 
     const cwdSet = new Set<string>();
     const addCwd = (raw?: string) => {
       if (!raw || !raw.trim()) return;
       try {
-        const resolved = path.resolve(expandHomePath(raw.trim()));
+        const resolved = canonicalizePathSync(expandHomePath(raw.trim()));
         if (resolved !== normHome) cwdSet.add(resolved);
       } catch {
         // Ignore invalid path
@@ -6763,6 +5339,9 @@ export class ProactiveEngine {
       .readMemory(this.settings.memoryFilePath)
       .catch(() => "");
     await this.ensureMemoryGraphBootstrapped(memoryContent).catch(() => undefined);
+    if (this.cachedWorkspaceDirsAt === 0 && this.paseo) {
+      await this.refreshWorkspaceDirsInBackground(false).catch(() => undefined);
+    }
     const knownWorkspaces = this.buildKnownWorkspaces(state);
     const replyToMessage = input.replyToMessageId
       ? state.messages.find((m) => m.id === input.replyToMessageId)
@@ -6799,7 +5378,7 @@ export class ProactiveEngine {
       cleanText &&
       !shouldSkipMemoryExtraction(cleanText)
     ) {
-      const normHomeCwd = path.resolve(expandHomePath(this.settings.homeCwd));
+      const normHomeCwd = canonicalizePathSync(expandHomePath(this.settings.homeCwd));
       const memoryWorkspaceCwds = memoryContent
         ? extractMemoryWorkspaceHints(memoryContent).map((h) => h.cwd)
         : [];
@@ -6808,7 +5387,7 @@ export class ProactiveEngine {
         ...memoryWorkspaceCwds,
       ].filter((cwd) => {
         try {
-          return path.resolve(expandHomePath(cwd)) !== normHomeCwd;
+          return canonicalizePathSync(expandHomePath(cwd)) !== normHomeCwd;
         } catch {
           return false;
         }
@@ -7135,8 +5714,8 @@ export class ProactiveEngine {
           effectiveIntentText,
           memoryContent,
         );
-        const normHome = path.resolve(expandHomePath(this.settings.homeCwd));
-        if (path.resolve(candidateCwd) !== normHome) {
+        const normHome = canonicalizePathSync(expandHomePath(this.settings.homeCwd));
+        if (canonicalizePathSync(candidateCwd) !== normHome) {
           const coordinator = await this.resolveCompanyCoordinator(candidateCwd);
           if (coordinator) {
             const groupName = coordinator.projectGroupName;
@@ -7153,16 +5732,11 @@ export class ProactiveEngine {
               excludeMessageIds: [userMsg.id],
               replyToMessageId: input.replyToMessageId,
             });
-            const l0CoordPrompt = [
-              `[来自 Paseo Bot 对话流的项目任务指派]`,
-              recentConvBlock,
-              `[当前用户指令]\n${cleanText}`,
-              `[误路由直转] 如确认本请求不属于本项目职责，请勿只回复文字建议，先调 \`paseo_bot_list_projects\` 定位目标项目并直接调用 \`paseo_bot_handoff_to_project_lead\` 改派。`,
-              formatBotRequestDirective(reqId),
-              DECISION_CALLBACK_CONTRACT,
-            ]
-              .filter(Boolean)
-              .join("\n\n");
+            const l0CoordPrompt = this.buildCoordinatorDispatchPrompt({
+              header: `[来自 Paseo Bot 对话流的项目任务指派]`,
+              bodyBlocks: [recentConvBlock, `[当前用户指令]\n${cleanText}`],
+              reqId,
+            });
             await this.paseo.agents.ref(coordinator.agentId).send(
               l0CoordPrompt,
               attachedImages.length > 0 ? { images: attachedImages } : undefined,
@@ -7891,108 +6465,6 @@ export class ProactiveEngine {
     return saved;
   }
 
-  async installPreset(presetId: PresetId): Promise<PresetInstallResult> {
-    const kbRoot = expandHomePath(this.settings.homeCwd);
-    if (presetId === "kb_inbox") {
-      const saved = await this.upsertTrigger({
-        name: "00-Inbox 新草稿自动整理",
-        description: "监听 00-Inbox 新增草稿，按 AGENTS.md 规范自动归类、补全元数据并更新 INDEX.md",
-        kind: "file_watch",
-        governance: "autonomous",
-        executionTarget: "scout_helper",
-        cwd: kbRoot,
-        watchPath: path.join(kbRoot, "00-Inbox"),
-        debounceMs: 6000,
-        cooldownSec: 60,
-        prompt: [
-          "检测到知识库 `00-Inbox/` 目录有文件变动。",
-          "1. 先检查 `00-Inbox/` 下是否有实质性的未整理笔记（忽略空文件、纯占位 README 或 `.gitkeep`）。如果没有需要消化的草稿，立即调用 `paseo_bot_report_outcome` 传入 `level: 'silent'` 静默退出。",
-          "2. 若有新草稿或资料，严格按照仓库根目录 `AGENTS.md` 规范消化归档至 `10-Projects/`、`20-Raw/` 或 `30-Wiki/`，补全 YAML Frontmatter 与 `[[双向链接]]`，并同步更新 `INDEX.md`。",
-          "3. 整理完成后调用 `paseo_bot_report_outcome`（`level: 'notify'`）汇报整理了哪些笔记。",
-        ].join("\n"),
-      });
-      return { id: saved.id, name: saved.name, isNativeSchedule: false };
-    }
-
-    if (presetId === "universal_webhook") {
-      const saved = await this.upsertTrigger({
-        name: "本地 Webhook 外部事件回调",
-        description: "接收快捷指令、脚本或外部告警推送并按优先级处理",
-        kind: "webhook",
-        governance: "require_approval",
-        executionTarget: "scout_helper",
-        cwd: kbRoot,
-        cooldownSec: 5,
-        prompt: [
-          "收到一条外部 Webhook 事件推送。",
-          "请评估事件内容：",
-          "- 若只是心跳测试或无需关注的噪音，调用 `paseo_bot_report_outcome` (`level: 'silent'`)。",
-          "- 若需要提醒用户关注或已完成安全的只读调研，调用 `paseo_bot_report_outcome` (`level: 'notify'`) 给出精炼结论。",
-          "- 若事件要求执行外发消息、修改关键业务数据等敏感操作，请调用 `paseo_bot_request_approval` 提交执行方案等待用户批准。",
-        ].join("\n"),
-      });
-      return { id: saved.id, name: saved.name, isNativeSchedule: false };
-    }
-
-    const currentSchedules = await this.fetchNativeSchedules(true);
-
-    if (presetId === "session_tidy") {
-      const existing = currentSchedules.find(
-        (s) => s.name.includes("会话自动整理") || s.cronExpression === "30 22 * * *",
-      );
-      if (existing) {
-        if (existing.status !== "active") {
-          await this.manageNativeSchedule({ id: existing.id, action: "resume" });
-        }
-        return { id: existing.id, name: existing.name, isNativeSchedule: true };
-      }
-      const created = await this.upsertNativeSchedule({
-        name: "每日 22:30 会话自动整理",
-        dailyTime: "22:30",
-        governance: "require_approval",
-        cwd: kbRoot,
-        prompt: [
-          "现在是每日工作区与会话整理时间。",
-          "1. 直接调用 `paseo_bot_tidy_sessions`（传入 `mode: 'preview'`）。",
-          "2. 若返回的 `actionCount` 为 0，说明当前工作区已经非常整洁，立即调用 `paseo_bot_report_outcome` (`level: 'silent'`) 静默退出。",
-          "3. 若已生成待确认整理预览卡片，直接结束本轮即可（无需重复发送额外卡片）。",
-        ].join("\n"),
-      });
-      return { id: created.id, name: created.name, isNativeSchedule: true };
-    }
-
-    const existingMorning = currentSchedules.find(
-      (s) =>
-        s.name.includes("早间汇总") ||
-        s.name.includes("晨间") ||
-        s.cronExpression === "30 8 * * *",
-    );
-    if (existingMorning) {
-      if (existingMorning.status !== "active") {
-        await this.manageNativeSchedule({ id: existingMorning.id, action: "resume" });
-      }
-      return { id: existingMorning.id, name: existingMorning.name, isNativeSchedule: true };
-    }
-
-    const createdMorning = await this.upsertNativeSchedule({
-      name: "每日 08:30 早间汇总",
-      dailyTime: "08:30",
-      governance: "notify",
-      cwd: kbRoot,
-      prompt: [
-        "现在是每日晨间巡检时间。",
-        "1. 调用 `paseo_bot_memory_read` 查看用户当前长期关注事项，并检查 `00-Inbox/` 及 `10-Projects/` 最新状态。",
-        "2. 如果没有任何待办事项或值得提醒的新动态，可调用 `paseo_bot_report_outcome` (`level: 'silent'`) 不打扰用户。",
-        "3. 如果有待推进事项或收件箱积压，整理一份不超过 6 行的清爽晨间简报，通过 `paseo_bot_report_outcome` (`level: 'notify'`) 推送给用户。",
-      ].join("\n"),
-    });
-    return {
-      id: createdMorning.id,
-      name: createdMorning.name,
-      isNativeSchedule: true,
-    };
-  }
-
   async toggleTrigger(id: string, enabled: boolean): Promise<boolean> {
     let found = false;
     await this.store.mutate((draft) => {
@@ -8178,20 +6650,6 @@ export class ProactiveEngine {
     ].join("\n");
 
     try {
-      if (trigger.executionTarget === "chief_bot") {
-        const chief = await this.ensureChiefBot();
-        await this.paseo.agents.ref(chief.agentId).send(composedPrompt);
-        await this.store.mutate((draft) => {
-          const t = draft.triggers.find((item) => item.id === trigger.id);
-          if (t) {
-            t.lastOutcome = "notify";
-            t.notifyCount += 1;
-          }
-        });
-        await this.broadcastSnapshot();
-        return;
-      }
-
       const expandedTriggerCwd = expandHomePath(trigger.cwd);
       const expandedHome = expandHomePath(this.settings.homeCwd);
       const targetCwd = (await pathExists(expandedTriggerCwd))
@@ -8299,16 +6757,17 @@ export class ProactiveEngine {
           } else if (runRes.status === "error") {
             throw new Error(runRes.error || "Scout helper ended with error");
           } else {
-            const split = splitReplyIntoPreviewAndDetails(text);
+            const formatted = formatProactiveBubbleText(text);
             const autoActions = extractSuggestedActionsFromMarkdown(text);
             await this.pushFeed({
               level: "notify",
               title: trigger.name,
-              summary: split.summary,
-              details: split.details,
+              summary: formatted.text,
+              details: formatted.details,
               actions: autoActions,
               triggerId: trigger.id,
               triggerName: trigger.name,
+              ...(formatted.truncated ? { agentId: helper.id } : {}),
               notifyDesktop: true,
               appendChiefTimeline: true,
               beforeMutate: (draft) => {
@@ -8632,9 +7091,6 @@ export class ProactiveEngine {
           a.decisionNote = "已被最新生成的整理预览覆盖";
         }
       }
-      draft.feed = draft.feed.filter(
-        (f) => !(f.level === "approval_required" && f.title.includes("工作区与会话整理预览")),
-      );
     });
 
     const approval = await this.createApproval({
@@ -8764,7 +7220,12 @@ export class ProactiveEngine {
             labelsCompany: agentLabels?.company || agentLabels?.["paseo-company/name"],
             fallbackTitle: typeof agent.title === "string" ? agent.title : undefined,
           });
-          const taskTitle = humanizeTaskTitle(peekedReq.matched?.taskTitle || groupLabel, 24);
+          const preferredGroupName =
+            groupLabel && groupLabel !== "对应项目组" ? groupLabel : undefined;
+          const taskTitle = sanitizeDisplayTargetName(
+            preferredGroupName || humanizeTaskTitle(peekedReq.matched?.taskTitle || groupLabel, 24),
+            "对应项目组",
+          );
           const resolvedOrigin = peekedReq.matched ?? this.agentOriginMap.get(agent.id);
 
           // T-051: Zero-confirmation misroute auto-reroute safety net MUST run before pending-decision capture
@@ -8784,59 +7245,15 @@ export class ProactiveEngine {
           }
 
           if (outcome.kind === "completed" && detectPendingDecisionFromReply(cleanedReply)) {
-            const cb = this.bridge.registerDecisionCallback({
-              id: createShortId("dec"),
-              kind: "decision",
-              agentId: agent.id,
-              taskTitle,
-              originChannel: resolvedOrigin?.originChannel || "paseo",
-              replyToExternalId: resolvedOrigin?.replyToExternalId ?? null,
-            });
-            let decisionSummary = buildPendingDecisionSummary(cleanedReply, cb.code, {
-              fallbackTitle: taskTitle,
-            });
-            const publicBaseUrl = normalizeApprovalPublicBaseUrl(this.settings.approvalPublicBaseUrl);
-            if (publicBaseUrl) {
-              const extractedOpts = extractDecisionOptions(cleanedReply);
-              const structuredOpts = parseStructuredDecisionOptions(extractedOpts.options);
-              const linkRec = await this.approvalLinks.createLink({
-                itemId: cb.id,
-                kind: "decision",
-                shortCode: cb.code,
-                title: taskTitle,
-                sourceGroup: groupLabel,
-                riskLevel: "medium",
-                summary: buildConclusionSummary(cleanedReply, taskTitle, 260).text,
-                details: cleanedReply,
-                options: structuredOpts,
-                agentId: agent.id,
-                originChannel: resolvedOrigin?.originChannel || "paseo",
-              });
-              const linkUrl = buildApprovalMagicLinkUrl(publicBaseUrl, linkRec.token);
-              if (linkUrl) {
-                decisionSummary = buildMagicLinkApprovalPushText({
-                  sourceGroup: groupLabel,
-                  title: taskTitle,
-                  linkUrl,
-                  shortCode: cb.code,
-                  options: structuredOpts,
-                  fallbackSummary: cleanedReply,
-                  kind: "decision",
-                });
-              }
-            }
-            await this.pushFeed({
-              level: "notify",
-              title: `待你拍板：${taskTitle}`,
-              summary: decisionSummary,
-              details: cleanedReply,
+            await this.emitPendingDecisionCard({
               agentId: agent.id,
               workspaceId: agent.workspaceId ?? undefined,
-              notifyDesktop: true,
-              appendChiefTimeline: true,
-              bypassQuietHours: true,
-              originChannel: resolvedOrigin?.originChannel || "paseo",
-              replyToExternalId: resolvedOrigin?.replyToExternalId ?? null,
+              taskTitle,
+              sourceGroup: groupLabel,
+              rawReply: cleanedReply,
+              shortSummaryMaxChars: 260,
+              originChannel: resolvedOrigin?.originChannel,
+              replyToExternalId: resolvedOrigin?.replyToExternalId,
             });
             return;
           }
@@ -8863,8 +7280,8 @@ export class ProactiveEngine {
             const matchedReq = consumed.matched ?? peekedReq.matched;
             const condensed =
               outcome.kind === "failed"
-                ? { text: `执行出错：${outcome.error.message}` }
-                : buildConclusionSummary(cleanedReply, taskTitle, 220);
+                ? { text: `执行出错：${outcome.error.message}`, details: undefined }
+                : formatProactiveBubbleText(cleanedReply);
 
             await this.upsertAgentFeedCard({
               agentId: agent.id,
@@ -8942,8 +7359,15 @@ export class ProactiveEngine {
             return;
           }
 
+          const allowImplicitDecision = isEligibleForImplicitDecisionCallback({
+            isCompanyLeadAgent,
+            agentLabels,
+            workerId: worker.id,
+          });
           const isPendingDecision =
-            outcome.kind === "completed" && detectPendingDecisionFromReply(cleanedWorkerReply);
+            allowImplicitDecision &&
+            outcome.kind === "completed" &&
+            detectPendingDecisionFromReply(cleanedWorkerReply);
 
           if (isPendingDecision) {
             const peeked = this.requestQueue.resolveForTurn({
@@ -8953,66 +7377,23 @@ export class ProactiveEngine {
               consume: false,
             });
             const originMeta = peeked.matched ?? this.agentOriginMap.get(worker.agentId);
-            const taskTitle = humanizeTaskTitle(
-              peeked.matched?.taskTitle || workerGroupLabel || cleanTitle || worker.title,
-              24,
+            const preferredWorkerGroup =
+              workerGroupLabel && workerGroupLabel !== "对应项目组" ? workerGroupLabel : undefined;
+            const taskTitle = sanitizeDisplayTargetName(
+              preferredWorkerGroup ||
+                humanizeTaskTitle(peeked.matched?.taskTitle || cleanTitle || worker.title, 24),
+              "对应项目组",
             );
-            const cb = this.bridge.registerDecisionCallback({
-              id: createShortId("dec"),
-              kind: "decision",
-              agentId: worker.agentId,
-              taskTitle,
-              originChannel: originMeta?.originChannel || "paseo",
-              replyToExternalId: originMeta?.replyToExternalId ?? null,
-            });
-            let decisionSummary = buildPendingDecisionSummary(cleanedWorkerReply, cb.code, {
-              fallbackTitle: taskTitle,
-            });
-            const workerShortSummary = buildConclusionSummary(cleanedWorkerReply, taskTitle, 220).text;
-            const publicBaseUrl = normalizeApprovalPublicBaseUrl(this.settings.approvalPublicBaseUrl);
-            if (publicBaseUrl) {
-              const extractedOpts = extractDecisionOptions(cleanedWorkerReply);
-              const structuredOpts = parseStructuredDecisionOptions(extractedOpts.options);
-              const sourceGroup = workerGroupLabel;
-              const linkRec = await this.approvalLinks.createLink({
-                itemId: cb.id,
-                kind: "decision",
-                shortCode: cb.code,
-                title: taskTitle,
-                sourceGroup,
-                riskLevel: "medium",
-                summary: workerShortSummary,
-                details: cleanedWorkerReply,
-                options: structuredOpts,
-                agentId: worker.agentId,
-                originChannel: originMeta?.originChannel || "paseo",
-              });
-              const linkUrl = buildApprovalMagicLinkUrl(publicBaseUrl, linkRec.token);
-              if (linkUrl) {
-                decisionSummary = buildMagicLinkApprovalPushText({
-                  sourceGroup,
-                  title: taskTitle,
-                  linkUrl,
-                  shortCode: cb.code,
-                  options: structuredOpts,
-                  fallbackSummary: cleanedWorkerReply,
-                  kind: "decision",
-                });
-              }
-            }
-            await this.pushFeed({
-              level: "notify",
-              title: `待你拍板：${taskTitle}`,
-              summary: decisionSummary,
-              details: cleanedWorkerReply,
+            await this.emitPendingDecisionCard({
               agentId: worker.agentId,
               workspaceId: worker.workspaceId,
-              notifyDesktop: true,
-              appendChiefTimeline: true,
-              bypassQuietHours: true,
-              originChannel: originMeta?.originChannel || "paseo",
-              replyToExternalId: originMeta?.replyToExternalId ?? null,
-              beforeMutate: (draft) => {
+              taskTitle,
+              sourceGroup: workerGroupLabel,
+              rawReply: cleanedWorkerReply,
+              shortSummaryMaxChars: 220,
+              originChannel: originMeta?.originChannel,
+              replyToExternalId: originMeta?.replyToExternalId,
+              beforeMutate: (draft, workerShortSummary) => {
                 const found = draft.workers.find((w) => w.id === worker.id);
                 if (found) {
                   found.status = "permission";
@@ -9050,11 +7431,6 @@ export class ProactiveEngine {
                   found.summary ||
                   (cleanedWorkerReply.trim().slice(0, 160) || cleanTitle || "completed");
               }
-              for (const f of draft.feed) {
-                if (f.agentId === worker.agentId && f.inProgress) {
-                  f.inProgress = false;
-                }
-              }
             });
             await this.broadcastSnapshot();
             return;
@@ -9070,8 +7446,8 @@ export class ProactiveEngine {
 
           const condensed =
             outcome.kind === "failed"
-              ? { text: `执行出错：${outcome.error.message}` }
-              : buildConclusionSummary(cleanedWorkerReply, cleanTitle, 220);
+              ? { text: `执行出错：${outcome.error.message}`, details: undefined }
+              : formatProactiveBubbleText(cleanedWorkerReply);
           const autoActions =
             outcome.kind === "completed"
               ? extractSuggestedActionsFromMarkdown(cleanedWorkerReply)
@@ -9183,11 +7559,6 @@ export class ProactiveEngine {
             found.status = "running";
             found.updatedAt = nowIso;
           }
-          for (const f of draft.feed) {
-            if (f.agentId === agent.id && f.level === "approval_required" && f.unread) {
-              f.unread = false;
-            }
-          }
         });
         await this.broadcastSnapshot();
       },
@@ -9210,11 +7581,6 @@ export class ProactiveEngine {
         if (found && (found.status === "running" || found.status === "permission")) {
           found.status = "completed";
           found.updatedAt = nowIso;
-        }
-        for (const f of draft.feed) {
-          if (f.agentId === agent.id && f.inProgress) {
-            f.inProgress = false;
-          }
         }
         for (const m of draft.messages) {
           if (this.isAckLinkedToAgent(m, agent.id, worker.id)) {
@@ -9256,12 +7622,6 @@ export class ProactiveEngine {
           worker.updatedAt = nowIso;
           changed = true;
         }
-        for (const f of draft.feed) {
-          if (f.agentId === agent.id && f.inProgress) {
-            f.inProgress = false;
-            changed = true;
-          }
-        }
       });
       if (changed) await this.broadcastSnapshot();
     });
@@ -9276,6 +7636,25 @@ export class ProactiveEngine {
     );
   }
 
+  private getWebhookSensorAvailability(): {
+    availability: EventSensorState["availability"];
+    note: string;
+  } {
+    const hasSecret = Boolean(
+      this.settings.webhookSecret.trim() || this.settings.channelBridgeInboundToken.trim(),
+    );
+    if (this.settings.webhookEnabled && hasSecret) {
+      return {
+        availability: "ready",
+        note: WEBHOOK_SENSOR_READY_NOTE,
+      };
+    }
+    return {
+      availability: "unconfigured",
+      note: WEBHOOK_SENSOR_UNCONFIGURED_NOTE,
+    };
+  }
+
   async probeEventSensors(targetId?: string): Promise<EventSensorState[]> {
     const state = await this.store.load();
     const loginPath = await this.getLoginPath().catch(() => process.env.PATH || "");
@@ -9286,6 +7665,11 @@ export class ProactiveEngine {
     const results = new Map<string, { availability: EventSensorState["availability"]; note: string }>();
     await Promise.all(
       targets.map(async (sensor) => {
+        // T-065: Webhook-mode sensors never invoke local CLI/IMAP probes
+        if (sensor.mode === "webhook") {
+          results.set(sensor.id, this.getWebhookSensorAvailability());
+          return;
+        }
         const adapter = this.sensorAdapters.get(sensor.kind);
         if (!adapter) {
           results.set(sensor.id, {
@@ -9328,12 +7712,27 @@ export class ProactiveEngine {
     await this.store.load();
     let updated: EventSensorState | undefined;
     let justEnabledWithoutWatermark = false;
+    let switchedToPoll = false;
 
     await this.store.mutate((draft) => {
       const target = draft.sensors.find((s) => s.id === input.id);
       if (!target) return;
 
       const wasEnabled = target.enabled;
+      const prevMode = target.mode;
+      if (input.mode === "poll" || input.mode === "webhook") {
+        target.mode = input.mode;
+        if (input.mode === "webhook") {
+          const whAvail = this.getWebhookSensorAvailability();
+          target.availability = whAvail.availability;
+          target.availabilityNote = whAvail.note;
+          if (whAvail.availability === "ready") {
+            target.lastError = undefined;
+          }
+        } else if (prevMode === "webhook") {
+          switchedToPoll = true;
+        }
+      }
       if (typeof input.enabled === "boolean") {
         target.enabled = input.enabled;
       }
@@ -9351,7 +7750,13 @@ export class ProactiveEngine {
         target.muteRules = target.muteRules.filter((r) => r.trim().toLowerCase() !== rmKey);
       }
 
-      if (!wasEnabled && target.enabled && !target.watermark && target.seenIds.length === 0) {
+      if (
+        target.mode !== "webhook" &&
+        !wasEnabled &&
+        target.enabled &&
+        !target.watermark &&
+        target.seenIds.length === 0
+      ) {
         justEnabledWithoutWatermark = true;
       }
       updated = { ...target };
@@ -9363,7 +7768,11 @@ export class ProactiveEngine {
 
     await this.broadcastSnapshot();
 
-    // First-time enable: establish baseline watermark immediately in background (0 notifications)
+    if (switchedToPoll && !this.stopped) {
+      void this.probeEventSensors(updated.id).catch(() => undefined);
+    }
+
+    // First-time enable (poll mode only): establish baseline watermark immediately in background (0 notifications)
     if (justEnabledWithoutWatermark && !this.stopped) {
       void this.evaluateEventSensor(updated.id).catch(() => undefined);
     }
@@ -9444,6 +7853,10 @@ export class ProactiveEngine {
       const sensor = state.sensors.find((s) => s.id === sensorId);
       if (!sensor) {
         return { ok: false, l0Filtered: 0, notified: 0, error: `Sensor ${sensorId} not found` };
+      }
+      // T-065: Strict zero-polling guard for webhook-mode sensors
+      if (sensor.mode === "webhook") {
+        return { ok: true, l0Filtered: 0, notified: 0 };
       }
 
       const adapter = this.sensorAdapters.get(sensor.kind);
@@ -9613,6 +8026,259 @@ export class ProactiveEngine {
       };
     } finally {
       this.pollingSensors.delete(sensorId);
+    }
+  }
+
+  /**
+   * T-065 (Plan A): Real-time inbound email webhook pipeline (L0 light noise filter + async L1 AI triage).
+   * - Never swallows the first email (no first-run watermark suppression).
+   * - Fast-paths email forwarding confirmation emails directly to the conversation stream.
+   * - Returns immediately (`202 queued`) before running async L1 triage so upstream workers never time out.
+   */
+  async ingestWebhookEmail(payload: WebhookEmailIngestPayload): Promise<{
+    statusCode: 200 | 202 | 404;
+    body: Record<string, unknown>;
+  }> {
+    const state = await this.store.load();
+    const rawSelector = (payload.sensorId ?? "").trim();
+    const sensor = rawSelector
+      ? state.sensors.find((s) => s.id === rawSelector || s.kind === rawSelector)
+      : state.sensors.find((s) => s.id === "sensor_gmail" || s.kind === "gmail");
+
+    if (!sensor) {
+      return {
+        statusCode: 404,
+        body: { ok: false, error: `Event sensor '${rawSelector || "sensor_gmail"}' not found` },
+      };
+    }
+
+    const nowIso = new Date().toISOString();
+    if (this.settings.globalPaused || !sensor.enabled) {
+      await this.store.mutate((draft) => {
+        const target = draft.sensors.find((s) => s.id === sensor.id);
+        if (target) {
+          target.lastCheckedAt = nowIso;
+        }
+      });
+      return {
+        statusCode: 202,
+        body: { ok: true, status: "ignored_disabled", sensorId: sensor.id },
+      };
+    }
+
+    const safeSnippet = (payload.snippet ?? "")
+      .replace(/\s+/g, " ")
+      .trim()
+      .slice(0, MAX_WEBHOOK_EMAIL_SNIPPET_CHARS);
+    const safeLinkUrl =
+      typeof payload.linkUrl === "string" && /^https?:\/\//i.test(payload.linkUrl.trim())
+        ? payload.linkUrl.trim()
+        : undefined;
+    const eventId = computeWebhookEmailId({
+      id: payload.id,
+      from: payload.from ?? "",
+      subject: payload.subject ?? "",
+      date: payload.date,
+      snippet: safeSnippet,
+    });
+
+    const event: SensorMailEvent = {
+      id: eventId,
+      from: (payload.from ?? "").trim(),
+      subject: (payload.subject ?? "").trim(),
+      snippet: safeSnippet,
+      date: payload.date?.trim() || nowIso,
+      ...(safeLinkUrl ? { linkUrl: safeLinkUrl } : {}),
+      ...(payload.labels && payload.labels.length > 0 ? { labels: payload.labels } : {}),
+    };
+
+    // 1. Idempotency deduplication (real-time mode: never swallows first email)
+    if (sensor.seenIds.includes(event.id)) {
+      return {
+        statusCode: 200,
+        body: { ok: true, status: "duplicate", sensorId: sensor.id, id: event.id },
+      };
+    }
+
+    const nextSeenIds = [event.id, ...sensor.seenIds].slice(0, MAX_SENSOR_SEEN_IDS);
+
+    // 2. Forwarding confirmation fast-path (bypass L0 OTP/noreply filter & L1 ignore risk)
+    if (isEmailForwardingConfirmation(event)) {
+      const userName = this.getEffectiveUserName(state);
+      const bubble = buildForwardingConfirmationBubble(sensor.name, event, userName);
+      await this.store.mutate((draft) => {
+        const target = draft.sensors.find((s) => s.id === sensor.id);
+        if (!target) return;
+        target.seenIds = nextSeenIds;
+        target.watermark = event.id;
+        target.lastCheckedAt = nowIso;
+        target.lastEventAt = nowIso;
+        target.availability = "ready";
+        target.availabilityNote = WEBHOOK_SENSOR_READY_NOTE;
+        target.lastError = undefined;
+        target.checkedCount += 1;
+        target.notifiedCount += 1;
+      });
+      await this.pushFeed({
+        level: "notify",
+        title: `${sensor.name} 转发确认`,
+        summary: bubble.text,
+        details: bubble.details,
+        triggerId: sensor.id,
+        triggerName: sensor.name,
+        notifyDesktop: true,
+        appendChiefTimeline: false,
+        bypassQuietHours: true,
+      });
+      return {
+        statusCode: 202,
+        body: { ok: true, status: "notified_confirmation", sensorId: sensor.id, id: event.id },
+      };
+    }
+
+    // 3. L0 zero-token light noise filter (honors HIGH_VALUE_PROTECTED_RE & BROKER_HIGH_RISK_RE)
+    const l0Reason = classifyL0EmailNoise(event, sensor.muteRules ?? []);
+    if (l0Reason) {
+      await this.store.mutate((draft) => {
+        const target = draft.sensors.find((s) => s.id === sensor.id);
+        if (!target) return;
+        target.seenIds = nextSeenIds;
+        target.watermark = event.id;
+        target.lastCheckedAt = nowIso;
+        target.availability = "ready";
+        target.availabilityNote = WEBHOOK_SENSOR_READY_NOTE;
+        target.lastError = undefined;
+        target.checkedCount += 1;
+        target.filteredCount += 1;
+        draft.routingTelemetry.l0Hits += 1;
+      });
+      await this.broadcastSnapshot();
+      return {
+        statusCode: 200,
+        body: { ok: true, status: "filtered_l0", reason: l0Reason, sensorId: sensor.id, id: event.id },
+      };
+    }
+
+    // 4. Passed L0 -> persist idempotency key immediately and return 202 queued; run L1 AI decision async
+    await this.store.mutate((draft) => {
+      const target = draft.sensors.find((s) => s.id === sensor.id);
+      if (!target) return;
+      target.seenIds = nextSeenIds;
+      target.watermark = event.id;
+      target.lastCheckedAt = nowIso;
+      target.lastEventAt = nowIso;
+      target.availability = "ready";
+      target.availabilityNote = WEBHOOK_SENSOR_READY_NOTE;
+      target.lastError = undefined;
+      target.checkedCount += 1;
+    });
+    await this.broadcastSnapshot();
+
+    if (!this.stopped) {
+      const task = this.runAsyncWebhookEmailL1Triage(sensor.id, sensor.name, event, nowIso)
+        .catch(() => undefined)
+        .finally(() => {
+          this.pendingWebhookTriageTasks.delete(task);
+        });
+      this.pendingWebhookTriageTasks.add(task);
+    }
+
+    return {
+      statusCode: 202,
+      body: { ok: true, status: "queued", sensorId: sensor.id, id: event.id },
+    };
+  }
+
+  async flushPendingWebhookTriage(): Promise<void> {
+    if (this.pendingWebhookTriageTasks.size === 0) return;
+    await Promise.allSettled([...this.pendingWebhookTriageTasks]);
+  }
+
+  private async runAsyncWebhookEmailL1Triage(
+    sensorId: string,
+    sensorName: string,
+    event: SensorMailEvent,
+    receivedAtIso: string,
+  ): Promise<void> {
+    const state = this.store.get();
+    const memoryContent = await this.store
+      .readMemory(this.settings.memoryFilePath)
+      .catch(() => "");
+    const butlerName = this.getEffectiveButlerName(state);
+    const userName = this.getEffectiveUserName(state);
+    const triagePrompt = await buildEmailSensorTriagePrompt(
+      {
+        butlerName,
+        userName,
+        sensorName,
+        memoryContent,
+        candidates: [event],
+      },
+      { promptsDir: this.promptsDir },
+    );
+
+    let rawTriageText: string;
+    try {
+      rawTriageText = await this.runSensorL1Triage(triagePrompt);
+    } catch (err) {
+      const errMsg = sanitizeSensorDiagnostic(err instanceof Error ? err.message : String(err));
+      await this.store.mutate((draft) => {
+        const target = draft.sensors.find((s) => s.id === sensorId);
+        if (target) {
+          target.lastError = `L1 初筛降级静默：${errMsg}`;
+        }
+      });
+      await this.broadcastSnapshot();
+      return;
+    }
+
+    const decisions = parseEmailTriageResponse(rawTriageText, new Set([event.id]));
+    if (!decisions) {
+      await this.store.mutate((draft) => {
+        const target = draft.sensors.find((s) => s.id === sensorId);
+        if (target) {
+          target.lastError = "L1 初筛输出非标准 JSON，已降级静默";
+        }
+      });
+      await this.broadcastSnapshot();
+      return;
+    }
+
+    const bubbles = buildSensorProactiveBubbles(
+      sensorName,
+      decisions,
+      new Map([[event.id, event]]),
+      userName,
+    );
+
+    await this.store.mutate((draft) => {
+      const target = draft.sensors.find((s) => s.id === sensorId);
+      if (!target) return;
+      target.lastError = undefined;
+      if (bubbles.length > 0) {
+        target.notifiedCount += bubbles.length;
+        target.lastEventAt = receivedAtIso;
+      } else {
+        target.filteredCount += 1;
+      }
+      draft.routingTelemetry.l1Hits += 1;
+    });
+
+    for (const bubble of bubbles) {
+      await this.pushFeed({
+        level: "notify",
+        title: `${sensorName} 新动态`,
+        summary: bubble.text,
+        details: bubble.details,
+        triggerId: sensorId,
+        triggerName: sensorName,
+        notifyDesktop: true,
+        appendChiefTimeline: false,
+      });
+    }
+
+    if (bubbles.length === 0) {
+      await this.broadcastSnapshot();
     }
   }
 
@@ -9967,7 +8633,7 @@ export class ProactiveEngine {
     visitedCwds: readonly string[];
   }): Promise<{ ok: boolean; agentId?: string; workspaceId?: string }> {
     if (!this.paseo) return { ok: false };
-    const normHome = path.resolve(expandHomePath(this.settings.homeCwd));
+    const normHome = canonicalizePathSync(expandHomePath(this.settings.homeCwd));
     const state = await this.store.load();
     const butlerName = this.getEffectiveButlerName(state);
     const shortTitle = humanizeTaskTitle(params.originalPrompt, 24) || "自动改派核查";
@@ -10481,24 +9147,15 @@ export class ProactiveEngine {
     });
 
     const recentConvBlock = buildRecentConversationContext(this.store.get().messages);
-    const handoffPrompt = [
-      `[跨项目动态转交 · 来自 Paseo Bot]`,
-      `任务主题：${input.title}`,
-      `目标项目：${resolvedCwd}`,
-      recentConvBlock ? `\n${recentConvBlock}` : "",
-      ``,
-      `### 只读排查结论与根因证据`,
-      input.findings.trim(),
-      ``,
-      `### 改造/修复诉求`,
-      input.requestedAction.trim(),
-      ``,
-      `[误路由直转] 如确认本请求不属于本项目职责，请勿只回复文字建议，先调 \`paseo_bot_list_projects\` 定位目标项目并直接调用 \`paseo_bot_handoff_to_project_lead\` 改派。`,
-      formatBotRequestDirective(reqId),
-      DECISION_CALLBACK_CONTRACT,
-    ]
-      .filter((line) => line !== undefined)
-      .join("\n");
+    const handoffPrompt = this.buildCoordinatorDispatchPrompt({
+      header: `[跨项目动态转交 · 来自 Paseo Bot]\n任务主题：${input.title}\n目标项目：${resolvedCwd}`,
+      bodyBlocks: [
+        recentConvBlock || undefined,
+        `### 只读排查结论与根因证据\n${input.findings.trim()}`,
+        `### 改造/修复诉求\n${input.requestedAction.trim()}`,
+      ],
+      reqId,
+    });
 
     await this.paseo.agents.ref(leadAgentId).send(handoffPrompt);
 
@@ -10560,13 +9217,32 @@ export class ProactiveEngine {
   ): Promise<{ replyMessageId: string; replyText: string; targetAgentId?: string } | null> {
     const parsed = parseExternalDecisionReply(cleanText);
     if (!parsed) {
-      // Allow direct quoted reply ONLY to an explicit pending "decision" callback (never approval/permission)
+      // T-064: Allow free-form quoted reply ONLY when `replyToExternalId` EXACTLY matches
+      // a pending "decision" callback (never fall through to unrelated callbacks, never approval/permission).
       if (ctx.replyToExternalId) {
         const quotedCb = this.bridge.findDecisionCallback({
           replyToExternalId: ctx.replyToExternalId,
+          exactReplyMatchOnly: true,
         });
         if (quotedCb && quotedCb.kind === "decision" && quotedCb.agentId && cleanText.length >= 2) {
           return this.forwardDecisionToDownstream(quotedCb.id, quotedCb.agentId, quotedCb.taskTitle, cleanText, ctx);
+        }
+      }
+      // T-064: Without a 4-digit code or exact quote, ONLY controlled short explicit directives
+      // (e.g. "确认"/"同意"/"按推荐") may target a pending `decision` callback.
+      // New questions or long sentences are NEVER hijacked.
+      if (isExplicitShortDecisionDirective(cleanText)) {
+        const latestDecisionCb = this.bridge.findDecisionCallback({
+          allowLatestDecisionOnly: true,
+        });
+        if (latestDecisionCb && latestDecisionCb.kind === "decision" && latestDecisionCb.agentId) {
+          return this.forwardDecisionToDownstream(
+            latestDecisionCb.id,
+            latestDecisionCb.agentId,
+            latestDecisionCb.taskTitle,
+            cleanText,
+            ctx,
+          );
         }
       }
       return null;
@@ -10725,7 +9401,20 @@ export class ProactiveEngine {
         .send(`[来自 ${ctx.originChannel} 的老板批示]\n${directiveText}\n\n请按上述批示继续执行。`)
         .catch(() => undefined);
     }
-    const replyText = `已把你的决定「${directiveText}」转达给「${taskTitle}」继续执行。`;
+    const trackedWorker = this.store
+      .get()
+      .workers.find((w) => w.agentId === targetAgentId && w.status !== "archived");
+    const resolvedGroup = trackedWorker?.cwd
+      ? await this.resolveLatestProjectGroupName(trackedWorker.cwd, {
+          workspaceId: trackedWorker.workspaceId,
+          fallbackTitle: taskTitle,
+        })
+      : undefined;
+    const displayTarget = sanitizeDisplayTargetName(
+      resolvedGroup && resolvedGroup !== "对应项目组" ? resolvedGroup : taskTitle,
+      "对应项目组",
+    );
+    const replyText = `已把你的决定「${directiveText}」转达给「${displayTarget}」继续执行。`;
     return this.emitDecisionReplyAck(
       replyText,
       {
@@ -10764,14 +9453,6 @@ export class ProactiveEngine {
             ) {
               m.unread = false;
               if (m.kind === "approval") m.status = "done";
-            }
-          }
-          for (const f of draft.feed) {
-            if (
-              (ctx.approvalId && f.approvalId === ctx.approvalId) ||
-              (targetAgentId && f.agentId === targetAgentId && f.unread)
-            ) {
-              f.unread = false;
             }
           }
           if (targetAgentId && ctx.workerNextStatus) {

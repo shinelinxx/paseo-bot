@@ -175,9 +175,6 @@ test("T-062: external channel short-code approval syncs Paseo Bot messages, unre
     const origMsg = afterState.messages.find((m) => m.approvalId === created.approvalId && m.kind === "approval");
     assert.equal(origMsg?.unread, false);
 
-    const origFeed = afterState.feed.find((f) => f.approvalId === created.approvalId);
-    assert.equal(origFeed?.unread, false);
-
     const ackMsg = afterState.messages.find(
       (m) => m.kind === "chat" && m.approvalId === created.approvalId && m.originChannel === "external:external_chat",
     );
@@ -305,9 +302,6 @@ test("T-062: Magic Link POST /a/:token/decide for decision & permission syncs un
     const afterState = await store.load();
     const origMsg = afterState.messages.find((m) => m.id === "msg_dec_unread");
     assert.equal(origMsg?.unread, false, "Original unread proactive message must be cleared");
-
-    const origFeed = afterState.feed.find((f) => f.id === "feed_dec_unread");
-    assert.equal(origFeed?.unread, false, "Original unread feed item must be cleared");
 
     const worker = afterState.workers.find((w) => w.agentId === agentId);
     assert.equal(worker?.status, "running", "Permission worker must resume to running");

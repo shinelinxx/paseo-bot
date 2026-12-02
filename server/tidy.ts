@@ -4,7 +4,6 @@ import path from "node:path";
 import type { PaseoAgent, PaseoApi, PaseoWorkspace } from "@getpaseo/client";
 import { execCommand } from "@getpaseo/plugin/server";
 import type { AgentTimelineItem } from "@getpaseo/protocol/agent-types";
-import { BOT_ALERT_TIMELINE_KIND } from "../shared/contracts.ts";
 import { createShortId, expandHomePath, getPluginDataDir } from "./storage.ts";
 
 export const TIDY_PLAN_HEADER_PREFIX = "# PASEO_BOT_TIDY_PLAN:";
@@ -671,17 +670,6 @@ function defaultHubTitleForDirectory(cwd: string, projectLabel: string): string 
   return `📌 常驻主控 · ${projectLabel || base}`;
 }
 
-function summarizeSingleLine(text: string, maxLen = 110): string {
-  const clean = text
-    .replace(/```[\s\S]*?```/g, "[代码块]")
-    .replace(/[#>*`]/g, "")
-    .replace(/\r?\n+/g, " ")
-    .replace(/\s+/g, " ")
-    .trim();
-  if (!clean) return "（无文本记录）";
-  return clean.length > maxLen ? `${clean.slice(0, maxLen - 1)}…` : clean;
-}
-
 export async function analyzeSessionsForTidy(input: {
   paseo: PaseoApi;
   chiefAgentId?: string | null;
@@ -896,145 +884,15 @@ export async function analyzeSessionsForTidy(input: {
     }
   }
 
-  // 2. Topic Clustering for Merge & Archive (within same cwd)
+  // 2. Stale One-off Sessions & Empty Shell Workspaces (merge-digest clustering pruned in T-076)
   const merges: TidyMergeAction[] = [];
-  const mergedSecondaryAgentIds = new Set<string>();
-  const mergedWorkspaceArchiveIds = new Set<string>();
-  const keeperTitleMap = new Map<string, string>();
-
-  const clusterCandidates = enriched.filter((e) => !isInternalBotTitle(e.currentTitle) && e.cwd);
-  const visited = new Set<string>();
-  let mrgIdx = 1;
-
-  for (let i = 0; i < clusterCandidates.length; i += 1) {
-    const seed = clusterCandidates[i];
-    if (visited.has(seed.id)) continue;
-
-    const group: EnrichedAgent[] = [seed];
-    for (let j = i + 1; j < clusterCandidates.length; j += 1) {
-      const other = clusterCandidates[j];
-      if (visited.has(other.id)) continue;
-      const sim = scoreSessionTopicSimilarity(
-        {
-          title: seed.currentTitle || seed.normalizedTitle,
-          firstPrompt: seed.firstUser,
-          category: seed.category,
-          cwd: seed.cwd,
-        },
-        {
-          title: other.currentTitle || other.normalizedTitle,
-          firstPrompt: other.firstUser,
-          category: other.category,
-          cwd: other.cwd,
-        },
-      );
-      if (sim >= 38) {
-        group.push(other);
-      }
-    }
-
-    if (group.length < 2) continue;
-
-    // Sort: active/running first, then sessions with real user messages (newest lastUserAtMs), then updatedAtMs
-    group.sort((a, b) => {
-      const aRun = a.status === "running" ? 1 : 0;
-      const bRun = b.status === "running" ? 1 : 0;
-      if (aRun !== bRun) return bRun - aRun;
-      const aHasMsg = a.lastUserAtMs > 0 ? 1 : 0;
-      const bHasMsg = b.lastUserAtMs > 0 ? 1 : 0;
-      if (aHasMsg !== bHasMsg) return bHasMsg - aHasMsg;
-      if (a.lastUserAtMs !== b.lastUserAtMs) return b.lastUserAtMs - a.lastUserAtMs;
-      return b.updatedAtMs - a.updatedAtMs;
-    });
-
-    const keeper = group[0];
-    const archivableSecondaries = group.slice(1).filter((s) => !s.isProtected);
-    if (archivableSecondaries.length === 0) continue;
-
-    for (const member of group) visited.add(member.id);
-
-    const secondaryExcerpts = await mapWithConcurrency(
-      archivableSecondaries,
-      3,
-      async (sec) =>
-        sec.status !== "closed"
-          ? readAgentTurnExcerpts(paseo, sec.id, 2_000)
-          : { firstUser: sec.currentTitle, lastAssistant: "", turnCountEstimate: 1 },
-    );
-
-    const secondaryItems: TidyMergeSecondaryItem[] = archivableSecondaries.map((sec, sIdx) => {
-      const secEx = secondaryExcerpts[sIdx];
-      mergedSecondaryAgentIds.add(sec.id);
-      const ws = sec.workspace;
-      const wsAgents = sec.workspaceId ? (agentsByWorkspace.get(sec.workspaceId) ?? []) : [];
-      const remainingInWs = wsAgents.filter(
-        (a) => a.id !== sec.id && !mergedSecondaryAgentIds.has(a.id),
-      );
-      const canArchiveWs = Boolean(
-        ws &&
-          ws.workspaceKind !== "worktree" &&
-          !ws.pinnedAt &&
-          !designatedHubWorkspaceIds.has(ws.id) &&
-          !protectedCompanyWorkspaceIds.has(ws.id) &&
-          ws.id !== keeper.workspaceId &&
-          ws.id !== input.chiefWorkspaceId &&
-          !activeTerminalWsIds.has(ws.id) &&
-          remainingInWs.length === 0,
-      );
-      if (canArchiveWs && sec.workspaceId) {
-        mergedWorkspaceArchiveIds.add(sec.workspaceId);
-      }
-
-      return {
-        agentId: sec.id,
-        shortId: sec.shortId,
-        workspaceId: sec.workspaceId,
-        archiveWorkspace: canArchiveWs,
-        title: sec.currentTitle || sec.normalizedTitle,
-        updatedAt: sec.updatedAtIso,
-        firstGoal: summarizeSingleLine(secEx.firstUser || sec.currentTitle, 140),
-        conclusion: summarizeSingleLine(
-          secEx.lastAssistant || `原会话「${sec.currentTitle || sec.normalizedTitle}」已归入本主线`,
-          180,
-        ),
-      };
-    });
-
-    const digestLines = [
-      `### 同主题历史会话合并摘要（${keeper.normalizedTitle}）`,
-      `保留主会话：\`${keeper.shortId}\`（${keeper.currentTitle || keeper.normalizedTitle}）`,
-      ``,
-      ...secondaryItems.map(
-        (s, idx) =>
-          `${idx + 1}. **${s.title}** (\`${s.shortId}\` · ${s.updatedAt.slice(0, 16).replace("T", " ")})\n   - 诉求：${s.firstGoal}\n   - 结论：${s.conclusion}`,
-      ),
-    ];
-
-    keeperTitleMap.set(keeper.id, keeper.normalizedTitle);
-    merges.push({
-      itemKey: `mrg_${mrgIdx++}`,
-      topicTitle: keeper.normalizedTitle,
-      category: keeper.category,
-      cwd: keeper.cwd,
-      keeperAgentId: keeper.id,
-      keeperShortId: keeper.shortId,
-      keeperWorkspaceId: keeper.workspaceId,
-      keeperNextTitle: keeper.normalizedTitle,
-      secondaries: secondaryItems,
-      mergedDigestMarkdown: digestLines.join("\n"),
-    });
-  }
-
-  // 3. Stale One-off Sessions & Empty Shell Workspaces
   const archives: TidyArchiveAction[] = [];
-  const archivedAgentIds = new Set<string>(mergedSecondaryAgentIds);
-  const archivedWorkspaceIds = new Set<string>(mergedWorkspaceArchiveIds);
+  const archivedAgentIds = new Set<string>();
+  const archivedWorkspaceIds = new Set<string>();
   let arcIdx = 1;
 
   for (const e of enriched) {
     if (archivedAgentIds.has(e.id) || e.isProtected) continue;
-    // Also don't archive the keeper of a merge cluster!
-    if (keeperTitleMap.has(e.id)) continue;
 
     const ageHours = Math.max(0, (now - e.updatedAtMs) / 3_600_000);
     const isStaleClosed = e.status === "closed" && ageHours >= closedHours;
@@ -1366,97 +1224,7 @@ export async function executeTidyPlan(input: {
     },
   );
 
-  // 3. Merges
-  for (const m of plan.merges) {
-    if (!approved.has(m.itemKey)) continue;
-    try {
-      const keeperRef = paseo.agents.ref(m.keeperAgentId);
-      // Save merged context into keeper metadata so future session opens inject it automatically
-      await keeperRef
-        .setMetadata({
-          "paseo-bot.mergedDigest": m.mergedDigestMarkdown.slice(0, 6000),
-          "paseo-bot.mergedAt": new Date().toISOString(),
-        })
-        .catch(() => undefined);
-
-      // Append visual timeline summary card in keeper session
-      await keeperRef.timeline
-        .append({
-          type: "plugin",
-          id: `tidy-merge-${plan.id}-${m.itemKey}`,
-          kind: BOT_ALERT_TIMELINE_KIND,
-          version: 1,
-          data: {
-            feedId: `tidy_${plan.id}_${m.itemKey}`,
-            level: "notify",
-            title: `已合并 ${m.secondaries.length} 条同主题历史会话`,
-            summary: `前序会话结论已汇总至此（后续对话将自动携带前情背景），原重复会话已归档。`,
-            details: m.mergedDigestMarkdown,
-            actions: [],
-            createdAt: new Date().toISOString(),
-          },
-        })
-        .catch(() => undefined);
-
-      // Optional Obsidian 00-Inbox digest note
-      if (plan.writeObsidianDigest && plan.obsidianInboxDir) {
-        try {
-          await fs.mkdir(plan.obsidianInboxDir, { recursive: true });
-          const dateStr = new Date().toISOString().slice(0, 10);
-          const safeSlug = m.topicTitle
-            .replace(/^\[[^\]]+\]\s*/u, "")
-            .replace(/[\\/:*?"<>|\s]+/g, "-")
-            .slice(0, 28);
-          const notePath = path.join(
-            plan.obsidianInboxDir,
-            `会话合并-${dateStr}-${safeSlug || m.keeperShortId}.md`,
-          );
-          const frontmatter = [
-            "---",
-            `title: "${m.topicTitle.replace(/"/g, "'")} · 会话合并归档"`,
-            `created: ${dateStr}`,
-            `updated: ${dateStr}`,
-            "type: session-digest",
-            "tags:",
-            "  - 会话归档",
-            `  - ${m.category}`,
-            `keeper_session: "${m.keeperAgentId}"`,
-            "---",
-            "",
-            m.mergedDigestMarkdown,
-            "",
-          ].join("\n");
-          input.markSelfWrite?.(notePath);
-          await fs.writeFile(notePath, frontmatter, "utf8");
-          summary.obsidianNotesPaths.push(notePath);
-        } catch {
-          // Non-fatal if KnowledgeBase folder does not exist
-        }
-      }
-
-      // Archive secondary sessions & redundant shell workspaces
-      for (const sec of m.secondaries) {
-        if (sec.archiveWorkspace && sec.workspaceId) {
-          const wsArc = await paseo.workspaces.ref(sec.workspaceId).archive().catch(() => null);
-          if (wsArc && !wsArc.error) {
-            summary.archivedWorkspaces += 1;
-            summary.archivedAgents += 1;
-            continue;
-          }
-        }
-        await paseo.agents.ref(sec.agentId).archive().catch(() => undefined);
-        summary.archivedAgents += 1;
-      }
-
-      summary.mergedClusters += 1;
-    } catch (err) {
-      summary.errors.push(
-        `合并主题 ${m.topicTitle} 失败: ${err instanceof Error ? err.message : String(err)}`,
-      );
-    }
-  }
-
-  // 4. Stale & Empty Archives
+  // 3. Stale & Empty Archives (merge-digest execution pruned in T-076)
   await mapWithConcurrency(
     plan.archives.filter((a) => approved.has(a.itemKey)),
     4,

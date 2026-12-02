@@ -7,29 +7,19 @@ import {
   appendWishDraftImages,
   clearBotStore,
   clearWishDraftImages,
-  confirmOptimisticWishFeed,
   getLiveBotSnapshot,
   getWishDraftImages,
-  isFeedItemNeedsAttention,
-  optimisticAddWishFeed,
-  optimisticExecuteFeedAction,
   optimisticManageNativeSchedule,
-  optimisticSnoozeFeed,
   removeWishDraftImage,
-  rollbackOptimisticWishFeed,
   setLiveBotSnapshot,
 } from "../client/store.ts";
 import {
   MAX_ATTACHED_IMAGES,
-  executeFeedActionRpc,
-  submitWishRpc,
+  sendChatMessageRpc,
 } from "../shared/contracts.ts";
 import {
   applyApprovalResolutionMutation,
-  applyFeedCurationMutation,
   cleanTaskTitle,
-  computeRoutineSuggestions,
-  draftMissionFromIntent,
   extractDailyTime,
   extractIntervalSec,
   extractSuggestedActionsFromMarkdown,
@@ -40,7 +30,6 @@ import {
   resolveWishSubmissionContent,
   routeDirectWishToSession,
   routeFollowUpCandidate,
-  splitReplyIntoPreviewAndDetails,
   type RoutableAgentCandidate,
 } from "../server/intent.ts";
 import {
@@ -55,7 +44,6 @@ import {
 } from "../server/storage.ts";
 import {
   buildNativeSchedulePromptWithGovernance,
-  extractSimpleDailyTimeFromCron,
   parseNativeScheduleRecord,
   readNativeSchedulesFromDisk,
   resolveScheduleCadenceArgs,
@@ -124,90 +112,13 @@ test("BotStateStore persists state atomically, guards self-writes, and appends m
   }
 });
 
-test("draftMissionFromIntent parses natural Chinese schedules, file watches, URLs, and confirmation modes", () => {
-  const defaultCwd = "~/Documents/KnowledgeBase";
-
+test("extractDailyTime and extractIntervalSec parse natural Chinese schedules", () => {
   assert.equal(extractDailyTime("每天早上8点半汇总收件箱"), "08:30");
   assert.equal(extractDailyTime("每天晚上 9:15 检查日志"), "21:15");
   assert.equal(extractIntervalSec("每 15 分钟检查一次"), 900);
-
-  const scheduleDraft = draftMissionFromIntent(
-    "每天早上 09:00 检查 OrderHub 待办异常并发送邮件提醒",
-    defaultCwd,
-  );
-  assert.equal(scheduleDraft.kind, "schedule");
-  assert.equal(scheduleDraft.dailyTime, "09:00");
-  assert.equal(scheduleDraft.governance, "require_approval");
-  assert.match(scheduleDraft.cwd ?? "", /OrderHub$/);
-
-  const watchDraft = draftMissionFromIntent(
-    "监听 00-Inbox 有新笔记就自动整理进 Wiki",
-    defaultCwd,
-  );
-  assert.equal(watchDraft.kind, "file_watch");
-  assert.equal(watchDraft.governance, "autonomous");
-  assert.match(watchDraft.watchPath ?? "", /00-Inbox$/);
-
-  const pollDraft = draftMissionFromIntent(
-    "每 10 分钟检查 https://status.example.com/health 是否正常",
-    defaultCwd,
-  );
-  assert.equal(pollDraft.kind, "poll_command");
-  assert.equal(pollDraft.pollCommand, "https://status.example.com/health");
-  assert.equal(pollDraft.pollIntervalSec, 600);
 });
 
-test("computeRoutineSuggestions surfaces rule suggestions for repeated workspace activity", () => {
-  const homeCwd = "~/Documents/KnowledgeBase";
-  const demoProject = path.join(os.homedir(), "Documents", "DemoService");
-  const nowIso = new Date().toISOString();
-  const suggestions = computeRoutineSuggestions(
-    {
-      chiefAgentId: null,
-      chiefWorkspaceId: null,
-      runtimePaused: null,
-      wakeTimestamps: [],
-      dismissedSuggestionIds: [],
-      triggers: [],
-      feed: [],
-      approvals: [],
-      workers: [
-        {
-          id: "w1",
-          agentId: "a1",
-          title: "检查接口日志",
-          cwd: demoProject,
-          provider: "antigravity/gemini-4-neon",
-          isolation: "local",
-          status: "completed",
-          goal: "check logs",
-          notifyChiefOnFinish: true,
-          createdAt: nowIso,
-          updatedAt: nowIso,
-        },
-        {
-          id: "w2",
-          agentId: "a2",
-          title: "核对异常请求",
-          cwd: demoProject,
-          provider: "antigravity/gemini-4-neon",
-          isolation: "local",
-          status: "completed",
-          goal: "verify requests",
-          notifyChiefOnFinish: true,
-          createdAt: nowIso,
-          updatedAt: nowIso,
-        },
-      ],
-    },
-    homeCwd,
-  );
-
-  assert.equal(suggestions.length, 1);
-  assert.match(suggestions[0].title, /DemoService/);
-});
-
-test("Feed filter feedback and approval auto-run promotion update persisted state cleanly", async () => {
+test("Approval auto-run promotion updates persisted state cleanly and stops double-writing legacy feed", async () => {
   const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), "paseo-curation-test-"));
   try {
     const store = new BotStateStore(tmpDir);
@@ -237,18 +148,6 @@ test("Feed filter feedback and approval auto-run promotion update persisted stat
         approvedCount: 0,
         noiseRules: [],
       });
-      draft.feed.push({
-        id: "feed_1",
-        createdAt: nowIso,
-        level: "notify",
-        title: "小额订阅扣款 $4.99",
-        summary: "iCloud 扣费 $4.99",
-        actions: [],
-        inProgress: false,
-        triggerId: "trg_1",
-        triggerName: "账单检查",
-        unread: true,
-      });
       draft.approvals.push({
         id: "apr_1",
         createdAt: nowIso,
@@ -265,13 +164,6 @@ test("Feed filter feedback and approval auto-run promotion update persisted stat
     });
 
     await store.mutate((draft) => {
-      const c = applyFeedCurationMutation(draft, {
-        feedId: "feed_1",
-        feedback: "down",
-        ruleNote: "低于 $50 的固定订阅不用提醒",
-      });
-      assert.equal(c.updatedTriggerName, "账单检查");
-
       const r = applyApprovalResolutionMutation(draft, {
         id: "apr_1",
         decision: "approved",
@@ -282,9 +174,7 @@ test("Feed filter feedback and approval auto-run promotion update persisted stat
     });
 
     const reloaded = await new BotStateStore(tmpDir).load();
-    assert.equal(reloaded.feed[0].feedback, "down");
-    assert.equal(reloaded.feed[0].unread, false);
-    assert.deepEqual(reloaded.triggers[0].noiseRules, ["低于 $50 的固定订阅不用提醒"]);
+    assert.equal(reloaded.feed.length, 0);
     assert.equal(reloaded.triggers[0].governance, "notify");
     assert.equal(reloaded.triggers[0].approvedCount, 1);
     assert.equal(reloaded.approvals[0].followUpPrompt, "Send draft v2 (edited)");
@@ -292,30 +182,6 @@ test("Feed filter feedback and approval auto-run promotion update persisted stat
   } finally {
     await fs.rm(tmpDir, { recursive: true, force: true });
   }
-});
-
-test("splitReplyIntoPreviewAndDetails preserves full long reports while extracting clean preview", () => {
-  const short = "一切正常，共检查 3 个目录，无待办。";
-  const shortRes = splitReplyIntoPreviewAndDetails(short);
-  assert.equal(shortRes.summary, short);
-  assert.equal(shortRes.details, undefined);
-
-  const longReport = [
-    "### 今日总览",
-    "1. 第一项重点结论说明",
-    "2. 第二项重点结论说明",
-    "3. 第三项重点结论说明",
-    "4. 第四项重点结论说明",
-    "5. 第五项重点结论说明",
-    "6. 第六项重点结论说明",
-    ...Array.from({ length: 40 }, (_, i) => `- 详细附录条目 #${i + 1}：完整保留不被 1200 字截断`),
-  ].join("\n");
-
-  const longRes = splitReplyIntoPreviewAndDetails(longReport);
-  assert.ok(longRes.details);
-  assert.equal(longRes.details, longReport);
-  assert.ok(longRes.summary.length < longReport.length);
-  assert.ok(longRes.details.startsWith(longRes.summary));
 });
 
 test("cleanTaskTitle strips redundant nested prefixes and extractSuggestedActionsFromMarkdown builds buttons", () => {
@@ -514,7 +380,7 @@ test("inferWorkspaceAndWatchPath matches paseo-bot, known workspaces, and MEMORY
   assert.equal(byMemoryChineseLabel.cwd, "/home/demo/Documents/paseo/paseo-bot");
 });
 
-test("applyApprovalResolutionMutation marks linked Inbox approval feed card read and resolved", async () => {
+test("applyApprovalResolutionMutation marks linked inline approval message read and resolved", async () => {
   const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), "paseo-apr-sync-"));
   try {
     const store = new BotStateStore(tmpDir);
@@ -530,15 +396,17 @@ test("applyApprovalResolutionMutation marks linked Inbox approval feed card read
         followUpPrompt: "Send mail",
         cwd: tmpDir,
       });
-      draft.feed.push({
-        id: "feed_apr_1",
+      draft.messages.push({
+        id: "msg_apr_1",
         createdAt: nowIso,
-        level: "approval_required",
-        title: "待确认：回复客户确认邮件",
-        summary: "发送确认邮件给 client@example.com",
+        role: "assistant",
+        kind: "approval",
+        text: "待确认：回复客户确认邮件",
         approvalId: "apr_sync_1",
-        actions: [],
-        inProgress: false,
+        images: [],
+        links: [],
+        quickActions: [],
+        status: "done",
         unread: true,
       });
     });
@@ -551,9 +419,8 @@ test("applyApprovalResolutionMutation marks linked Inbox approval feed card read
     });
 
     const state = store.get();
-    assert.equal(state.feed[0].unread, false);
-    assert.equal(state.feed[0].level, "notify");
-    assert.equal(state.feed[0].title, "已确认：回复客户确认邮件");
+    assert.equal(state.approvals[0].status, "approved");
+    assert.equal(state.messages[0].unread, false);
   } finally {
     await fs.rm(tmpDir, { recursive: true, force: true });
   }
@@ -643,74 +510,6 @@ test("hasDirectSessionReferenceHint quickly detects explicit session/workspace r
   assert.equal(hasDirectSessionReferenceHint("检查 AlphaCommerce 今日未报单记录"), false);
   assert.equal(hasDirectSessionReferenceHint("检查当前所有工作区与近期后台子任务的最新进度"), false);
   assert.equal(hasDirectSessionReferenceHint("工作区「   」"), false);
-});
-
-test("optimistic wish feed lifecycle preserves card across intermediate snapshots, deduplicates on server confirmation, and rolls back cleanly", () => {
-  clearBotStore();
-  try {
-    const baseSnapshot = {
-      ...getLiveBotSnapshot(),
-      feed: [
-        {
-          id: "feed_old_1",
-          createdAt: "2026-11-26T10:00:00.000Z",
-          level: "notify" as const,
-          title: "历史汇报",
-          summary: "旧内容",
-          actions: [],
-          inProgress: false,
-          unread: false,
-        },
-      ],
-    };
-    setLiveBotSnapshot(baseSnapshot);
-    const oldCardRef = getLiveBotSnapshot().feed[0];
-
-    // 1. Optimistic insert appears immediately at top of feed
-    const optId = optimisticAddWishFeed("帮我检查今天所有未完成的待办事项");
-    assert.equal(getLiveBotSnapshot().feed.length, 2);
-    assert.equal(getLiveBotSnapshot().feed[0].id, optId);
-    assert.equal(getLiveBotSnapshot().feed[0].inProgress, true);
-    assert.equal(getLiveBotSnapshot().feed[1], oldCardRef);
-
-    // 2. Unrelated server snapshot before RPC finishes does NOT wipe out optimistic card
-    setLiveBotSnapshot({ ...baseSnapshot, hourlyWakesUsed: 1 });
-    assert.equal(getLiveBotSnapshot().feed.length, 2);
-    assert.equal(getLiveBotSnapshot().feed[0].id, optId);
-    assert.equal(getLiveBotSnapshot().feed[1], oldCardRef);
-
-    // 3. Server RPC returns feedId, then snapshot broadcast arrives -> seamless replacement with zero duplicates
-    confirmOptimisticWishFeed(optId, "feed_srv_1");
-    setLiveBotSnapshot({
-      ...baseSnapshot,
-      feed: [
-        {
-          id: "feed_srv_1",
-          createdAt: new Date().toISOString(),
-          level: "wish",
-          title: "正在处理：帮我检查今天所有未完成的待办事项",
-          summary: "帮我检查今天所有未完成的待办事项",
-          actions: [],
-          inProgress: true,
-          unread: false,
-        },
-        ...baseSnapshot.feed,
-      ],
-    });
-    assert.equal(getLiveBotSnapshot().feed.length, 2);
-    assert.equal(getLiveBotSnapshot().feed[0].id, "feed_srv_1");
-    assert.equal(getLiveBotSnapshot().feed[1], oldCardRef);
-
-    // 4. Failed submission rolls back optimistic card cleanly
-    const failedOptId = optimisticAddWishFeed("一个会失败的任务");
-    assert.equal(getLiveBotSnapshot().feed.length, 3);
-    assert.equal(getLiveBotSnapshot().feed[0].id, failedOptId);
-    rollbackOptimisticWishFeed(failedOptId);
-    assert.equal(getLiveBotSnapshot().feed.length, 2);
-    assert.equal(getLiveBotSnapshot().feed[0].id, "feed_srv_1");
-  } finally {
-    clearBotStore();
-  }
 });
 
 test("normalizeSessionTitleFast rewrites colloquial prompts into [Category] concise titles and preserves structured titles", () => {
@@ -877,295 +676,47 @@ test("parseInvalidModeError extracts rejected mode and available modes from Pase
   assert.equal(parseInvalidModeError(new Error("Network timeout")), null);
 });
 
-test("optimisticExecuteFeedAction and optimisticSnoozeFeed apply instant UI state and roll back cleanly", () => {
-  clearBotStore();
-  try {
-    setLiveBotSnapshot({
-      chiefAgentId: null,
-      chiefWorkspaceId: null,
-      webhookBaseUrl: null,
-      hourlyWakesUsed: 0,
-      hourlyWakeLimit: 24,
-      globalPaused: false,
-      unreadCount: 1,
-      pendingApprovalCount: 0,
-      runningWorkerCount: 0,
-      totalSilentChecks: 0,
-      triggers: [],
-      nativeSchedules: [],
-      feed: [
-        {
-          id: "feed_inline_1",
-          createdAt: "2026-11-27T00:00:00.000Z",
-          level: "notify",
-          title: "巡检报告",
-          summary: "发现 1 项待办",
-          actions: [
-            {
-              id: "act_1",
-              label: "立即跟进",
-              kind: "wish",
-              prompt: "请跟进",
-            },
-          ],
-          inProgress: false,
-          agentId: "agt_origin",
-          unread: true,
-        },
-      ],
-      approvals: [],
-      workers: [],
-      routineSuggestions: [],
-      knownWorkspaces: [],
-      memoryContent: "",
-      memoryPath: "",
-    });
-
-    const rollbackAction = optimisticExecuteFeedAction("feed_inline_1", {
-      actionId: "act_1",
-      markInProgress: true,
-    });
-    const afterAction = getLiveBotSnapshot();
-    assert.equal(afterAction.unreadCount, 0);
-    assert.equal(afterAction.feed[0].unread, false);
-    assert.equal(afterAction.feed[0].inProgress, true);
-    assert.ok(afterAction.feed[0].actions[0].executedAt);
-
-    rollbackAction();
-    const afterRollback = getLiveBotSnapshot();
-    assert.equal(afterRollback.unreadCount, 1);
-    assert.equal(afterRollback.feed[0].unread, true);
-    assert.equal(afterRollback.feed[0].inProgress, false);
-    assert.equal(afterRollback.feed[0].actions[0].executedAt, undefined);
-
-    const rollbackSnooze = optimisticSnoozeFeed("feed_inline_1", 60);
-    const afterSnooze = getLiveBotSnapshot();
-    assert.equal(afterSnooze.unreadCount, 0);
-    assert.ok(afterSnooze.feed[0].snoozedUntil);
-
-    rollbackSnooze();
-    const afterSnoozeRollback = getLiveBotSnapshot();
-    assert.equal(afterSnoozeRollback.unreadCount, 1);
-    assert.equal(afterSnoozeRollback.feed[0].snoozedUntil, undefined);
-  } finally {
-    clearBotStore();
-  }
-});
-
-test("isFeedItemNeedsAttention excludes cards whose actions were executed, snoozed, in-progress, or read errors", () => {
-  const nowMs = Date.parse("2026-11-27T10:45:00.000Z");
-  const baseCard = {
-    id: "feed_1",
-    createdAt: "2026-11-27T01:00:00.000Z",
-    level: "worker_update" as const,
-    title: "已完成：测试卡片",
-    summary: "摘要",
-    inProgress: false,
-    unread: false,
-  };
-
-  // Unacted action button -> still needs attention (even if read)
-  assert.equal(
-    isFeedItemNeedsAttention(
-      {
-        ...baseCard,
-        actions: [{ id: "a1", label: "一键落地", kind: "delegate" }],
-      },
-      { nowMs },
-    ),
-    true,
-  );
-
-  // Single action already executed -> leaves attention
-  assert.equal(
-    isFeedItemNeedsAttention(
-      {
-        ...baseCard,
-        actions: [
-          {
-            id: "a1",
-            label: "待确认审批卡",
-            kind: "wish",
-            executedAt: "2026-11-27T01:16:27.587Z",
-          },
-        ],
-      },
-      { nowMs },
-    ),
-    false,
-  );
-
-  // Mutually exclusive options where one was already executed -> leaves attention
-  assert.equal(
-    isFeedItemNeedsAttention(
-      {
-        ...baseCard,
-        level: "notify",
-        actions: [
-          {
-            id: "a1",
-            label: "方案 A（推荐）",
-            kind: "delegate",
-            executedAt: "2026-11-26T15:27:07.701Z",
-          },
-          {
-            id: "a2",
-            label: "方案 B",
-            kind: "delegate",
-          },
-        ],
-      },
-      { nowMs },
-    ),
-    false,
-  );
-
-  // Snoozed into the future -> leaves attention; expired snooze -> back in attention
-  assert.equal(
-    isFeedItemNeedsAttention(
-      {
-        ...baseCard,
-        snoozedUntil: "2026-11-27T12:00:00.000Z",
-        actions: [{ id: "a1", label: "稍后处理", kind: "wish" }],
-      },
-      { nowMs },
-    ),
-    false,
-  );
-  assert.equal(
-    isFeedItemNeedsAttention(
-      {
-        ...baseCard,
-        snoozedUntil: "2026-11-27T09:00:00.000Z",
-        actions: [{ id: "a1", label: "稍后处理", kind: "wish" }],
-      },
-      { nowMs },
-    ),
-    true,
-  );
-
-  // In-progress or downvoted -> excluded
-  assert.equal(
-    isFeedItemNeedsAttention(
-      {
-        ...baseCard,
-        inProgress: true,
-        actions: [{ id: "a1", label: "继续", kind: "wish" }],
-      },
-      { nowMs },
-    ),
-    false,
-  );
-  assert.equal(
-    isFeedItemNeedsAttention(
-      {
-        ...baseCard,
-        feedback: "down",
-        actions: [{ id: "a1", label: "继续", kind: "wish" }],
-      },
-      { nowMs },
-    ),
-    false,
-  );
-
-  // Error cards: unread needs attention, read does not
-  assert.equal(
-    isFeedItemNeedsAttention(
-      { ...baseCard, level: "error", unread: true, actions: [] },
-      { nowMs },
-    ),
-    true,
-  );
-  assert.equal(
-    isFeedItemNeedsAttention(
-      { ...baseCard, level: "error", unread: false, actions: [] },
-      { nowMs },
-    ),
-    false,
-  );
-
-  // Approval required: resolved ID excluded, unresolved included
-  assert.equal(
-    isFeedItemNeedsAttention(
-      {
-        ...baseCard,
-        level: "approval_required",
-        approvalId: "apr_done",
-        actions: [],
-      },
-      { resolvedApprovalIds: new Set(["apr_done"]), nowMs },
-    ),
-    false,
-  );
-  assert.equal(
-    isFeedItemNeedsAttention(
-      {
-        ...baseCard,
-        level: "approval_required",
-        approvalId: "apr_open",
-        actions: [],
-      },
-      { resolvedApprovalIds: new Set(["apr_done"]), nowMs },
-    ),
-    true,
-  );
-
-  // Completed card with no actions -> excluded
-  assert.equal(
-    isFeedItemNeedsAttention({ ...baseCard, actions: [] }, { nowMs }),
-    false,
-  );
-});
-
-test("submitWishRpc and executeFeedActionRpc validate pasted image attachments", () => {
+test("sendChatMessageRpc validates pasted image attachments", () => {
   const sampleImage = {
     data: "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=",
     mimeType: "image/png",
     name: "screenshot.png",
   };
 
-  // Image-only wish is allowed
-  const imageOnly = submitWishRpc.input.safeParse({
-    wish: "",
+  // Image-only message is allowed
+  const imageOnly = sendChatMessageRpc.input.safeParse({
+    text: "",
     images: [sampleImage],
   });
   assert.equal(imageOnly.success, true);
 
-  // Text + image wish is allowed
-  const textAndImage = submitWishRpc.input.safeParse({
-    wish: "帮我看看这张截图的报错",
+  // Text + image is allowed
+  const textAndImage = sendChatMessageRpc.input.safeParse({
+    text: "帮我看看这张截图的报错",
     images: [sampleImage],
   });
   assert.equal(textAndImage.success, true);
 
-  // Empty wish without images is rejected
-  const empty = submitWishRpc.input.safeParse({ wish: "   " });
+  // Empty text without images is rejected
+  const empty = sendChatMessageRpc.input.safeParse({ text: "   " });
   assert.equal(empty.success, false);
 
   // Non-image mimeType is rejected
-  const badMime = submitWishRpc.input.safeParse({
-    wish: "test",
+  const badMime = sendChatMessageRpc.input.safeParse({
+    text: "test",
     images: [{ data: "abc", mimeType: "application/pdf" }],
   });
   assert.equal(badMime.success, false);
 
   // Exceeding MAX_ATTACHED_IMAGES is rejected
-  const tooMany = submitWishRpc.input.safeParse({
-    wish: "test",
+  const tooMany = sendChatMessageRpc.input.safeParse({
+    text: "test",
     images: Array.from({ length: MAX_ATTACHED_IMAGES + 1 }, () => sampleImage),
   });
   assert.equal(tooMany.success, false);
-
-  // Inline feed follow-up accepts images
-  const followUp = executeFeedActionRpc.input.safeParse({
-    feedId: "feed_1",
-    customKind: "wish",
-    images: [sampleImage],
-  });
-  assert.equal(followUp.success, true);
 });
 
-test("wish draft image store enforces max limit, removal, and optimistic image-only cards", () => {
+test("wish draft image store enforces max limit and removal", () => {
   clearBotStore();
   try {
     const makeImg = (n: number) => ({
@@ -1190,13 +741,6 @@ test("wish draft image store enforces max limit, removal, and optimistic image-o
 
     removeWishDraftImage("img_1");
     assert.equal(getWishDraftImages().length, MAX_ATTACHED_IMAGES - 1);
-
-    const optId = optimisticAddWishFeed("", 2);
-    const snap = getLiveBotSnapshot();
-    const card = snap.feed.find((f) => f.id === optId);
-    assert.ok(card);
-    assert.equal(card.title, "正在处理：2 张图片任务");
-    assert.equal(card.summary, "[附 2 张图片]");
 
     clearWishDraftImages();
     assert.equal(getWishDraftImages().length, 0);
@@ -1250,10 +794,6 @@ test("normalizeAgentImages and resolveWishSubmissionContent handle data URLs, ra
 });
 
 test("unified native schedules helpers parse disk JSON, convert cadence, and update store optimistically", async () => {
-  assert.equal(extractSimpleDailyTimeFromCron("15 9 * * *"), "09:15");
-  assert.equal(extractSimpleDailyTimeFromCron("30 22 * * *"), "22:30");
-  assert.equal(extractSimpleDailyTimeFromCron("30 9,21 * * *"), undefined);
-
   assert.deepEqual(
     resolveScheduleCadenceArgs({ dailyTime: "08:30", timezone: "Asia/Shanghai" }),
     { mode: "cron", cron: "30 8 * * *", timezone: "Asia/Shanghai" },

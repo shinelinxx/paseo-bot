@@ -206,16 +206,6 @@ export function buildRecentConversationContext(
   return `${header}\n${lines.join("\n")}`;
 }
 
-/**
- * T-049: Strip system-appended intent rewrite suffixes like "（关联对象：…；所属项目：…）"
- * so downstream routers never feed self-polluted annotations back into scoring.
- */
-export function stripSystemIntentSuffix(text: string): string {
-  return (text ?? "")
-    .replace(/（(?:(?:关联对象|所属项目|引用内容|当前话题)[：:][^）]+)）\s*$/u, "")
-    .trim();
-}
-
 export type MemoryReconcileOpType = "ADD" | "UPDATE" | "INVALIDATE" | "NOOP";
 
 export interface MemoryReconcileEdgeInput {

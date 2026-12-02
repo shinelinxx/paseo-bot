@@ -1,20 +1,14 @@
 import { Platform } from "react-native";
 import { MAX_ATTACHED_IMAGES } from "../shared/contracts";
-import {
-  shouldHideSidebarProjectGroup,
-  type HiddenPinnedProjectsSpec,
-} from "./sidebar-filter";
 
-interface WebRect {
-  width: number;
-  height: number;
-}
+type WebListener = (event: WebEvent) => void;
+type WebListenerOpts = boolean | { capture?: boolean };
 
 interface WebEvent {
-  type?: string;
-  defaultPrevented?: boolean;
   preventDefault(): void;
   stopPropagation(): void;
+  clipboardData?: WebDataTransfer | null;
+  dataTransfer?: WebDataTransfer | null;
 }
 
 interface WebFile {
@@ -23,78 +17,12 @@ interface WebFile {
   size: number;
 }
 
-interface WebDataTransferItem {
-  kind: string;
-  type: string;
-  getAsFile(): WebFile | null;
-}
-
 interface WebDataTransfer {
-  items?: ArrayLike<WebDataTransferItem>;
+  items?: ArrayLike<{ kind: string; type: string; getAsFile(): WebFile | null }>;
   files?: ArrayLike<WebFile>;
   types?: ArrayLike<string>;
   dropEffect?: string;
   getData?(format: string): string;
-}
-
-interface WebClipboardEvent extends WebEvent {
-  clipboardData?: WebDataTransfer | null;
-}
-
-interface WebDragEvent extends WebEvent {
-  dataTransfer?: WebDataTransfer | null;
-}
-
-interface WebElement {
-  textContent?: string | null;
-  id?: string;
-  tagName?: string;
-  isConnected?: boolean;
-  isContentEditable?: boolean;
-  type?: string;
-  accept?: string;
-  multiple?: boolean;
-  files?: ArrayLike<WebFile> | null;
-  value?: string;
-  rows?: number;
-  scrollHeight?: number;
-  scrollTop?: number;
-  style?: Record<string, string>;
-  width?: number;
-  height?: number;
-  getAttribute(name: string): string | null;
-  setAttribute(name: string, value: string): void;
-  removeAttribute(name: string): void;
-  closest(selector: string): WebElement | null;
-  contains?(other: unknown): boolean;
-  querySelector(selector: string): WebElement | null;
-  querySelectorAll(selector: string): ArrayLike<WebElement>;
-  appendChild?(child: WebElement): WebElement;
-  remove?(): void;
-  click?(): void;
-  getBoundingClientRect?(): WebRect;
-  addEventListener?(
-    type: string,
-    listener: (event: WebEvent) => void,
-    options?: boolean | { capture?: boolean },
-  ): void;
-  removeEventListener?(
-    type: string,
-    listener: (event: WebEvent) => void,
-    options?: boolean | { capture?: boolean },
-  ): void;
-  getContext?(kind: "2d"): WebCanvas2DContext | null;
-  toDataURL?(type?: string, quality?: number): string;
-}
-
-interface WebCanvas2DContext {
-  drawImage(
-    image: WebImageElement,
-    dx: number,
-    dy: number,
-    dWidth: number,
-    dHeight: number,
-  ): void;
 }
 
 interface WebImageElement {
@@ -107,6 +35,51 @@ interface WebImageElement {
   onerror: (() => void) | null;
 }
 
+interface WebElement {
+  id?: string;
+  textContent?: string | null;
+  tagName?: string;
+  isConnected?: boolean;
+  isContentEditable?: boolean;
+  type?: string;
+  accept?: string;
+  multiple?: boolean;
+  files?: ArrayLike<WebFile> | null;
+  value?: string;
+  scrollHeight?: number;
+  scrollTop?: number;
+  style?: Record<string, string>;
+  width?: number;
+  height?: number;
+  getAttribute?(name: string): string | null;
+  setAttribute?(name: string, value: string): void;
+  closest?(selector: string): WebElement | null;
+  contains?(other: unknown): boolean;
+  querySelector?(selector: string): WebElement | null;
+  appendChild?(child: WebElement): WebElement;
+  remove?(): void;
+  click?(): void;
+  getBoundingClientRect?(): { width: number; height: number };
+  addEventListener?(type: string, listener: WebListener, opts?: WebListenerOpts): void;
+  removeEventListener?(type: string, listener: WebListener, opts?: WebListenerOpts): void;
+  getContext?(kind: "2d"): {
+    drawImage(img: WebImageElement, dx: number, dy: number, dw: number, dh: number): void;
+  } | null;
+  toDataURL?(type?: string, quality?: number): string;
+}
+
+interface WebDocument {
+  head?: WebElement | null;
+  body?: WebElement | null;
+  documentElement?: WebElement | null;
+  activeElement?: WebElement | null;
+  createElement(tagName: string): WebElement;
+  getElementById(id: string): WebElement | null;
+  querySelectorAll?(selector: string): ArrayLike<WebElement>;
+  addEventListener?(type: string, listener: WebListener, opts?: WebListenerOpts): void;
+  removeEventListener?(type: string, listener: WebListener, opts?: WebListenerOpts): void;
+}
+
 interface WebFileReader {
   result: string | null;
   onload: (() => void) | null;
@@ -114,60 +87,10 @@ interface WebFileReader {
   readAsDataURL(file: WebFile): void;
 }
 
-interface WebDocument {
-  hidden?: boolean;
-  head?: WebElement | null;
-  body?: WebElement | null;
-  documentElement?: WebElement | null;
-  activeElement?: WebElement | null;
-  createElement(tagName: string): WebElement;
-  getElementById(id: string): WebElement | null;
-  querySelector?(selector: string): WebElement | null;
-  querySelectorAll(selector: string): ArrayLike<WebElement>;
-  addEventListener?(
-    type: string,
-    listener: (event: WebEvent) => void,
-    options?: boolean | { capture?: boolean },
-  ): void;
-  removeEventListener?(
-    type: string,
-    listener: (event: WebEvent) => void,
-    options?: boolean | { capture?: boolean },
-  ): void;
-}
-
-interface WebMutationRecord {
-  target?: WebElement | null;
-  addedNodes?: ArrayLike<WebElement>;
-  removedNodes?: ArrayLike<WebElement>;
-}
-
-interface WebMutationObserver {
-  observe(
-    target: WebElement,
-    options: {
-      childList?: boolean;
-      subtree?: boolean;
-      attributes?: boolean;
-      attributeFilter?: string[];
-    },
-  ): void;
-  disconnect(): void;
-}
-
-type WebMutationObserverCtor = new (
-  callback: (records: ArrayLike<WebMutationRecord>) => void,
-) => WebMutationObserver;
-type WebFileReaderCtor = new () => WebFileReader;
-type WebImageCtor = new () => WebImageElement;
-
 interface WebGlobal {
   document?: WebDocument;
-  MutationObserver?: WebMutationObserverCtor;
-  FileReader?: WebFileReaderCtor;
-  Image?: WebImageCtor;
-  requestAnimationFrame?: (cb: () => void) => number;
-  cancelAnimationFrame?: (id: number) => void;
+  FileReader?: new () => WebFileReader;
+  Image?: new () => WebImageElement;
 }
 
 export interface PastedImageItem {
@@ -189,15 +112,11 @@ export interface MountImagePasteOptions {
   onDragActiveChange?: (active: boolean) => void;
 }
 
-const STYLE_ELEMENT_ID = "paseo-bot-hide-pinned-projects-style";
+type ImageFileEntry = { file: WebFile; mimeType: string };
+
 const COMPOSER_STYLE_ELEMENT_ID = "paseo-bot-composer-focus-reset-style";
 const COMPOSER_INPUT_ATTR = "data-paseo-bot-composer-input";
 const COMPOSER_SHELL_ATTR = "data-paseo-bot-composer-shell";
-const HIDDEN_ATTR = "data-paseo-bot-hidden-project";
-const PROJECT_ROW_PREFIX = "sidebar-project-row-";
-const PROJECT_ROW_SELECTOR = `[data-testid^="${PROJECT_ROW_PREFIX}"]`;
-const WORKSPACE_ROW_SELECTOR = '[data-testid^="sidebar-workspace-row-"]';
-const HIDDEN_SELECTOR = `[${HIDDEN_ATTR}="1"]`;
 
 const MAX_RAW_IMAGE_BYTES = 16 * 1024 * 1024;
 const MAX_ENCODED_BASE64_CHARS = 11 * 1024 * 1024;
@@ -216,19 +135,20 @@ const IMAGE_EXT_TO_MIME: Record<string, string> = {
   ".heif": "image/heif",
 };
 
+const NON_TEXT_INPUT_TYPES = new Set(["button", "submit", "checkbox", "radio"]);
 const handledPasteEvents = new WeakSet<object>();
 let pastedImageSeq = 0;
 
 function getWebGlobal(): WebGlobal | null {
   if (Platform.OS !== "web") return null;
   const g = globalThis as unknown as WebGlobal;
-  if (!g.document || typeof g.document.querySelectorAll !== "function") return null;
-  return g;
+  return g.document && typeof g.document.querySelectorAll === "function" ? g : null;
 }
 
-export function isWebImageInputSupported(): boolean {
-  const g = getWebGlobal();
-  return Boolean(g?.document && typeof g.FileReader === "function");
+function resolveDomElement(candidate: unknown): WebElement | null {
+  if (!candidate || typeof candidate !== "object") return null;
+  const el = candidate as WebElement;
+  return typeof el.addEventListener === "function" ? el : null;
 }
 
 function resolveComposerTextarea(
@@ -237,18 +157,16 @@ function resolveComposerTextarea(
 ): WebElement | null {
   const fromInput = resolveDomElement(inputCandidate);
   if (fromInput) {
-    if ((fromInput.tagName || "").toUpperCase() === "TEXTAREA") {
-      return fromInput;
-    }
+    if ((fromInput.tagName || "").toUpperCase() === "TEXTAREA") return fromInput;
     const nested = fromInput.querySelector?.("textarea");
     if (nested) return nested;
   }
-  const fromShell = resolveDomElement(shellCandidate);
-  if (fromShell) {
-    const nested = fromShell.querySelector?.("textarea");
-    if (nested) return nested;
-  }
-  return null;
+  return resolveDomElement(shellCandidate)?.querySelector?.("textarea") ?? null;
+}
+
+export function isWebImageInputSupported(): boolean {
+  const g = getWebGlobal();
+  return Boolean(g?.document && typeof g.FileReader === "function");
 }
 
 /**
@@ -256,34 +174,18 @@ function resolveComposerTextarea(
  * `:focus-visible` rules never draw a rectangular focus outline inside the rounded composer pill.
  */
 export function ensureComposerFocusResetStyle(): void {
-  const g = getWebGlobal();
-  if (!g?.document) return;
-  const doc = g.document;
-  if (doc.getElementById(COMPOSER_STYLE_ELEMENT_ID)) return;
+  const doc = getWebGlobal()?.document;
+  if (!doc || doc.getElementById(COMPOSER_STYLE_ELEMENT_ID)) return;
   const container = doc.head ?? doc.documentElement;
-  if (!container || typeof container.appendChild !== "function") return;
+  if (!container?.appendChild) return;
   const styleEl = doc.createElement("style");
   styleEl.id = COMPOSER_STYLE_ELEMENT_ID;
-  styleEl.textContent = [
-    `[${COMPOSER_INPUT_ATTR}="1"],`,
-    `[${COMPOSER_INPUT_ATTR}="1"]:focus,`,
-    `[${COMPOSER_INPUT_ATTR}="1"]:focus-visible,`,
-    `[${COMPOSER_INPUT_ATTR}="1"]:active,`,
-    `[${COMPOSER_SHELL_ATTR}="1"] textarea,`,
-    `[${COMPOSER_SHELL_ATTR}="1"] textarea:focus,`,
-    `[${COMPOSER_SHELL_ATTR}="1"] textarea:focus-visible,`,
-    `[${COMPOSER_SHELL_ATTR}="1"] textarea:active {`,
-    "  outline: none !important;",
-    "  outline-width: 0 !important;",
-    "  outline-style: none !important;",
-    "  box-shadow: none !important;",
-    "  border: none !important;",
-    "  background: transparent !important;",
-    "  resize: none !important;",
-    "  margin: 0 !important;",
-    "  box-sizing: border-box !important;",
-    "}",
-  ].join("\n");
+  const states = ["", ":focus", ":focus-visible", ":active"];
+  const selectors = [
+    ...states.map((s) => `[${COMPOSER_INPUT_ATTR}="1"]${s}`),
+    ...states.map((s) => `[${COMPOSER_SHELL_ATTR}="1"] textarea${s}`),
+  ];
+  styleEl.textContent = `${selectors.join(",\n")} {\n  outline: none !important;\n  outline-width: 0 !important;\n  outline-style: none !important;\n  box-shadow: none !important;\n  border: none !important;\n  background: transparent !important;\n  resize: none !important;\n  margin: 0 !important;\n  box-sizing: border-box !important;\n}`;
   container.appendChild(styleEl);
 }
 
@@ -298,23 +200,25 @@ export function prepareWebComposerInput(
   if (Platform.OS !== "web") return;
   ensureComposerFocusResetStyle();
   const shellEl = resolveDomElement(shellCandidate);
-  if (shellEl && shellEl.getAttribute(COMPOSER_SHELL_ATTR) !== "1") {
-    shellEl.setAttribute(COMPOSER_SHELL_ATTR, "1");
+  if (shellEl && shellEl.getAttribute?.(COMPOSER_SHELL_ATTR) !== "1") {
+    shellEl.setAttribute?.(COMPOSER_SHELL_ATTR, "1");
   }
   const textarea = resolveComposerTextarea(inputCandidate, shellCandidate);
   if (!textarea) return;
-  if (textarea.getAttribute(COMPOSER_INPUT_ATTR) !== "1") {
-    textarea.setAttribute(COMPOSER_INPUT_ATTR, "1");
+  if (textarea.getAttribute?.(COMPOSER_INPUT_ATTR) !== "1") {
+    textarea.setAttribute?.(COMPOSER_INPUT_ATTR, "1");
   }
-  if (textarea.getAttribute("rows") !== "1") {
-    textarea.setAttribute("rows", "1");
+  if (textarea.getAttribute?.("rows") !== "1") {
+    textarea.setAttribute?.("rows", "1");
   }
   if (textarea.style) {
-    textarea.style.outline = "none";
-    textarea.style.boxShadow = "none";
-    textarea.style.border = "none";
-    textarea.style.background = "transparent";
-    textarea.style.resize = "none";
+    Object.assign(textarea.style, {
+      outline: "none",
+      boxShadow: "none",
+      border: "none",
+      background: "transparent",
+      resize: "none",
+    });
   }
 }
 
@@ -366,92 +270,69 @@ export function syncWebTextareaHeight(
   return nextHeight;
 }
 
-function createImageId(): string {
-  pastedImageSeq += 1;
-  return `img_${Date.now().toString(36)}_${pastedImageSeq}`;
-}
-
 function inferImageMimeType(file: WebFile, hintType?: string): string | null {
   const direct = (file.type || hintType || "").trim().toLowerCase();
-  if (direct.startsWith("image/")) {
-    return direct;
-  }
+  if (direct.startsWith("image/")) return direct;
   const name = (file.name || "").trim().toLowerCase();
   const dotIdx = name.lastIndexOf(".");
-  if (dotIdx !== -1) {
-    const ext = name.slice(dotIdx);
-    if (IMAGE_EXT_TO_MIME[ext]) {
-      return IMAGE_EXT_TO_MIME[ext];
-    }
+  return dotIdx !== -1 ? (IMAGE_EXT_TO_MIME[name.slice(dotIdx)] ?? null) : null;
+}
+
+function collectImageEntriesFromFiles(
+  files: ArrayLike<WebFile> | null | undefined,
+  onUnsupported?: () => void,
+): ImageFileEntry[] {
+  if (!files?.length) return [];
+  const entries: ImageFileEntry[] = [];
+  for (let i = 0; i < files.length; i += 1) {
+    const file = files[i];
+    if (!file) continue;
+    const mimeType = inferImageMimeType(file);
+    if (mimeType) entries.push({ file, mimeType });
+    else onUnsupported?.();
   }
-  return null;
+  return entries;
 }
 
 function extractImageFilesFromTransfer(
   transfer: WebDataTransfer | null | undefined,
-): Array<{ file: WebFile; mimeType: string }> {
+): ImageFileEntry[] {
   if (!transfer) return [];
-  const results: Array<{ file: WebFile; mimeType: string }> = [];
-
-  if (transfer.items && transfer.items.length > 0) {
+  const results: ImageFileEntry[] = [];
+  if (transfer.items?.length) {
     for (let i = 0; i < transfer.items.length; i += 1) {
       const item = transfer.items[i];
       if (!item || item.kind !== "file") continue;
       const file = item.getAsFile();
-      if (!file) continue;
-      const mimeType = inferImageMimeType(file, item.type);
-      if (!mimeType) continue;
-      results.push({ file, mimeType });
+      const mimeType = file ? inferImageMimeType(file, item.type) : null;
+      if (file && mimeType) results.push({ file, mimeType });
     }
   }
-
-  if (results.length === 0 && transfer.files && transfer.files.length > 0) {
-    for (let i = 0; i < transfer.files.length; i += 1) {
-      const file = transfer.files[i];
-      if (!file) continue;
-      const mimeType = inferImageMimeType(file);
-      if (!mimeType) continue;
-      results.push({ file, mimeType });
-    }
-  }
-
-  return results;
+  return results.length > 0 ? results : collectImageEntriesFromFiles(transfer.files);
 }
 
 function hasFileTransferType(transfer: WebDataTransfer | null | undefined): boolean {
   if (!transfer) return false;
-  if (transfer.files && transfer.files.length > 0) return true;
-  if (transfer.types) {
-    for (let i = 0; i < transfer.types.length; i += 1) {
-      if (transfer.types[i] === "Files") return true;
-    }
-  }
-  if (transfer.items) {
-    for (let i = 0; i < transfer.items.length; i += 1) {
-      if (transfer.items[i]?.kind === "file") return true;
-    }
-  }
-  return false;
+  if (transfer.files?.length) return true;
+  if (transfer.types && Array.from(transfer.types).includes("Files")) return true;
+  return Boolean(transfer.items && Array.from(transfer.items).some((it) => it?.kind === "file"));
 }
 
 function isPlainTextOnlyFilenames(
   plainText: string,
-  files: ReadonlyArray<{ file: WebFile; mimeType: string }>,
+  files: readonly ImageFileEntry[],
 ): boolean {
   const trimmed = plainText.trim();
   if (!trimmed) return true;
   const fileNames = new Set(
-    files
-      .map((entry) => (entry.file.name || "").trim().toLowerCase())
-      .filter((name) => name.length > 0),
+    files.map((e) => (e.file.name || "").trim().toLowerCase()).filter(Boolean),
   );
   if (fileNames.size === 0) return false;
   const lines = trimmed
     .split(/\r?\n/)
     .map((line) => line.trim().toLowerCase())
-    .filter((line) => line.length > 0);
-  if (lines.length === 0) return true;
-  return lines.every((line) => fileNames.has(line));
+    .filter(Boolean);
+  return lines.length === 0 || lines.every((line) => fileNames.has(line));
 }
 
 function parseDataUrl(
@@ -463,29 +344,17 @@ function parseDataUrl(
   const parsedMime = match[1].trim().toLowerCase();
   const mimeType = parsedMime.startsWith("image/") ? parsedMime : fallbackMime;
   const data = match[2].replace(/\s+/g, "");
-  if (!data) return null;
-  return {
-    data,
-    mimeType,
-    previewUri: `data:${mimeType};base64,${data}`,
-  };
+  return data ? { data, mimeType, previewUri: `data:${mimeType};base64,${data}` } : null;
 }
 
 function readFileAsDataUrl(g: WebGlobal, file: WebFile): Promise<string> {
   return new Promise((resolve, reject) => {
-    const ReaderCtor = g.FileReader;
-    if (!ReaderCtor) {
-      reject(new Error("FileReader unavailable"));
-      return;
-    }
-    const reader = new ReaderCtor();
-    reader.onload = () => {
-      if (typeof reader.result === "string") {
-        resolve(reader.result);
-      } else {
-        reject(new Error("Empty FileReader result"));
-      }
-    };
+    if (!g.FileReader) return reject(new Error("FileReader unavailable"));
+    const reader = new g.FileReader();
+    reader.onload = () =>
+      typeof reader.result === "string"
+        ? resolve(reader.result)
+        : reject(new Error("Empty FileReader result"));
     reader.onerror = () => reject(new Error("Failed to read image file"));
     reader.readAsDataURL(file);
   });
@@ -509,13 +378,11 @@ async function maybeCompressDataUrl(
 
   try {
     const img = await new Promise<WebImageElement>((resolve, reject) => {
-      const ImageCtor = g.Image!;
-      const el = new ImageCtor();
+      const el = new g.Image!();
       el.onload = () => resolve(el);
       el.onerror = () => reject(new Error("Image decode failed"));
       el.src = dataUrl;
     });
-
     const srcW = img.naturalWidth || img.width;
     const srcH = img.naturalHeight || img.height;
     if (!srcW || !srcH) return dataUrl;
@@ -523,7 +390,6 @@ async function maybeCompressDataUrl(
     const scale = Math.min(1, MAX_COMPRESSED_DIMENSION / Math.max(srcW, srcH));
     const targetW = Math.max(1, Math.round(srcW * scale));
     const targetH = Math.max(1, Math.round(srcH * scale));
-
     const canvas = g.document.createElement("canvas");
     canvas.width = targetW;
     canvas.height = targetH;
@@ -531,15 +397,9 @@ async function maybeCompressDataUrl(
     if (!ctx || typeof canvas.toDataURL !== "function") return dataUrl;
 
     ctx.drawImage(img, 0, 0, targetW, targetH);
-
-    // Prefer JPEG for huge screenshots/photos so payloads stay compact and snappy
-    const jpegUrl = canvas.toDataURL("image/jpeg", 0.88);
-    if (jpegUrl && jpegUrl.length < dataUrl.length) {
-      return jpegUrl;
-    }
-    const webpUrl = canvas.toDataURL("image/webp", 0.88);
-    if (webpUrl && webpUrl.length < dataUrl.length) {
-      return webpUrl;
+    for (const targetMime of ["image/jpeg", "image/webp"] as const) {
+      const compressed = canvas.toDataURL(targetMime, 0.88);
+      if (compressed && compressed.length < dataUrl.length) return compressed;
     }
     return dataUrl;
   } catch {
@@ -549,13 +409,11 @@ async function maybeCompressDataUrl(
 
 async function convertFilesToPastedImages(
   g: WebGlobal,
-  entries: ReadonlyArray<{ file: WebFile; mimeType: string }>,
+  entries: readonly ImageFileEntry[],
   onError?: (reason: ImageInputErrorReason) => void,
 ): Promise<PastedImageItem[]> {
-  const limited = entries.slice(0, MAX_ATTACHED_IMAGES);
   const items: PastedImageItem[] = [];
-
-  for (const { file, mimeType } of limited) {
+  for (const { file, mimeType } of entries.slice(0, MAX_ATTACHED_IMAGES)) {
     if (file.size > MAX_RAW_IMAGE_BYTES) {
       onError?.("too_large");
       continue;
@@ -572,28 +430,20 @@ async function convertFilesToPastedImages(
         onError?.("too_large");
         continue;
       }
-      const approxBytes = Math.round((parsed.data.length * 3) / 4);
+      pastedImageSeq += 1;
       items.push({
-        id: createImageId(),
+        id: `img_${Date.now().toString(36)}_${pastedImageSeq}`,
         data: parsed.data,
         mimeType: parsed.mimeType,
         previewUri: parsed.previewUri,
         name: file.name ? file.name.slice(0, 120) : undefined,
-        sizeBytes: approxBytes,
+        sizeBytes: Math.round((parsed.data.length * 3) / 4),
       });
     } catch {
       onError?.("read_failed");
     }
   }
-
   return items;
-}
-
-function resolveDomElement(candidate: unknown): WebElement | null {
-  if (!candidate || typeof candidate !== "object") return null;
-  const el = candidate as WebElement;
-  if (typeof el.addEventListener === "function") return el;
-  return null;
 }
 
 function isEditableElement(el: WebElement | null | undefined): boolean {
@@ -602,8 +452,7 @@ function isEditableElement(el: WebElement | null | undefined): boolean {
   const tag = (el.tagName || "").toUpperCase();
   if (tag === "TEXTAREA" || tag === "SELECT") return true;
   if (tag === "INPUT") {
-    const inputType = (el.getAttribute?.("type") || el.type || "text").toLowerCase();
-    return inputType !== "button" && inputType !== "submit" && inputType !== "checkbox" && inputType !== "radio";
+    return !NON_TEXT_INPUT_TYPES.has((el.getAttribute?.("type") || el.type || "text").toLowerCase());
   }
   const role = (el.getAttribute?.("role") || "").toLowerCase();
   return role === "textbox" || role === "combobox" || role === "searchbox";
@@ -611,11 +460,8 @@ function isEditableElement(el: WebElement | null | undefined): boolean {
 
 function isElementVisible(el: WebElement): boolean {
   if (el.isConnected === false) return false;
-  if (typeof el.getBoundingClientRect === "function") {
-    const rect = el.getBoundingClientRect();
-    if (rect.width <= 0 || rect.height <= 0) return false;
-  }
-  return true;
+  const rect = el.getBoundingClientRect?.();
+  return !rect || (rect.width > 0 && rect.height > 0);
 }
 
 /**
@@ -624,29 +470,29 @@ function isElementVisible(el: WebElement): boolean {
  */
 export function mountWebImagePasteTarget(options: MountImagePasteOptions): () => void {
   const g = getWebGlobal();
-  if (!g?.document) return () => {};
-  const doc = g.document;
+  const doc = g?.document;
   const el = resolveDomElement(options.container);
-  if (!el) return () => {};
+  if (!g || !doc || !el) return () => {};
 
   let disposed = false;
   let dragDepth = 0;
 
   const setDragActive = (active: boolean) => {
-    if (!disposed) {
-      options.onDragActiveChange?.(active);
-    }
+    if (!disposed) options.onDragActiveChange?.(active);
   };
 
-  const handlePasteEvent = (rawEvent: WebEvent, isDocumentFallback: boolean) => {
-    if (disposed || handledPasteEvents.has(rawEvent)) return;
-    const event = rawEvent as WebClipboardEvent;
+  const emitEntries = (entries: readonly ImageFileEntry[]) => {
+    void convertFilesToPastedImages(g, entries, options.onError).then((images) => {
+      if (!disposed && images.length > 0) options.onImages(images);
+    });
+  };
 
+  const handlePaste = (ev: WebEvent, isDocumentFallback: boolean) => {
+    if (disposed || handledPasteEvents.has(ev)) return;
     if (isDocumentFallback) {
       if (!isElementVisible(el)) return;
       const activeEl = doc.activeElement;
-      const activeInsideSelf = Boolean(activeEl && el.contains?.(activeEl));
-      if (!activeInsideSelf) {
+      if (!activeEl || !el.contains?.(activeEl)) {
         if (isEditableElement(activeEl)) return;
         const activeModal = activeEl?.closest?.('[role="dialog"], [aria-modal="true"]');
         const selfModal = el.closest?.('[role="dialog"], [aria-modal="true"]');
@@ -654,90 +500,70 @@ export function mountWebImagePasteTarget(options: MountImagePasteOptions): () =>
       }
     }
 
-    const imageEntries = extractImageFilesFromTransfer(event.clipboardData);
-    if (imageEntries.length === 0) return;
+    const entries = extractImageFilesFromTransfer(ev.clipboardData);
+    if (entries.length === 0) return;
 
-    handledPasteEvents.add(rawEvent);
-    const plainText = event.clipboardData?.getData?.("text/plain") ?? "";
-    if (isPlainTextOnlyFilenames(plainText, imageEntries)) {
-      event.preventDefault();
-    }
-
-    void convertFilesToPastedImages(g, imageEntries, options.onError).then((images) => {
-      if (!disposed && images.length > 0) {
-        options.onImages(images);
-      }
-    });
+    handledPasteEvents.add(ev);
+    const plainText = ev.clipboardData?.getData?.("text/plain") ?? "";
+    if (isPlainTextOnlyFilenames(plainText, entries)) ev.preventDefault();
+    emitEntries(entries);
   };
 
-  const onElementPaste = (ev: WebEvent) => handlePasteEvent(ev, false);
-  const onDocumentPaste = (ev: WebEvent) => handlePasteEvent(ev, true);
+  const elementListeners: Array<[string, WebListener, WebListenerOpts?]> = [
+    ["paste", (ev) => handlePaste(ev, false), true],
+    [
+      "dragenter",
+      (ev) => {
+        if (!hasFileTransferType(ev.dataTransfer)) return;
+        ev.preventDefault();
+        dragDepth += 1;
+        if (dragDepth === 1) setDragActive(true);
+      },
+    ],
+    [
+      "dragover",
+      (ev) => {
+        if (!hasFileTransferType(ev.dataTransfer)) return;
+        ev.preventDefault();
+        if (ev.dataTransfer) ev.dataTransfer.dropEffect = "copy";
+      },
+    ],
+    [
+      "dragleave",
+      (ev) => {
+        if (!hasFileTransferType(ev.dataTransfer) && dragDepth === 0) return;
+        dragDepth = Math.max(0, dragDepth - 1);
+        if (dragDepth === 0) setDragActive(false);
+      },
+    ],
+    [
+      "drop",
+      (ev) => {
+        const hasFiles = hasFileTransferType(ev.dataTransfer);
+        dragDepth = 0;
+        setDragActive(false);
+        if (!hasFiles) return;
+        ev.preventDefault();
+        ev.stopPropagation();
+        const entries = extractImageFilesFromTransfer(ev.dataTransfer);
+        if (entries.length === 0) {
+          options.onError?.("unsupported");
+          return;
+        }
+        emitEntries(entries);
+      },
+    ],
+  ];
 
-  const onDragEnter = (rawEvent: WebEvent) => {
-    const ev = rawEvent as WebDragEvent;
-    if (!hasFileTransferType(ev.dataTransfer)) return;
-    ev.preventDefault();
-    dragDepth += 1;
-    if (dragDepth === 1) setDragActive(true);
-  };
-
-  const onDragOver = (rawEvent: WebEvent) => {
-    const ev = rawEvent as WebDragEvent;
-    if (!hasFileTransferType(ev.dataTransfer)) return;
-    ev.preventDefault();
-    if (ev.dataTransfer) {
-      ev.dataTransfer.dropEffect = "copy";
-    }
-  };
-
-  const onDragLeave = (rawEvent: WebEvent) => {
-    const ev = rawEvent as WebDragEvent;
-    if (!hasFileTransferType(ev.dataTransfer) && dragDepth === 0) return;
-    dragDepth = Math.max(0, dragDepth - 1);
-    if (dragDepth === 0) setDragActive(false);
-  };
-
-  const onDrop = (rawEvent: WebEvent) => {
-    const ev = rawEvent as WebDragEvent;
-    const hasFiles = hasFileTransferType(ev.dataTransfer);
-    dragDepth = 0;
-    setDragActive(false);
-    if (!hasFiles) return;
-
-    ev.preventDefault();
-    ev.stopPropagation();
-    const imageEntries = extractImageFilesFromTransfer(ev.dataTransfer);
-    if (imageEntries.length === 0) {
-      options.onError?.("unsupported");
-      return;
-    }
-    void convertFilesToPastedImages(g, imageEntries, options.onError).then((images) => {
-      if (!disposed && images.length > 0) {
-        options.onImages(images);
-      }
-    });
-  };
-
-  el.addEventListener?.("paste", onElementPaste, true);
-  el.addEventListener?.("dragenter", onDragEnter);
-  el.addEventListener?.("dragover", onDragOver);
-  el.addEventListener?.("dragleave", onDragLeave);
-  el.addEventListener?.("drop", onDrop);
-  if (options.captureWindowPaste) {
-    doc.addEventListener?.("paste", onDocumentPaste, false);
-  }
+  const onDocumentPaste: WebListener = (ev) => handlePaste(ev, true);
+  for (const [type, fn, opts] of elementListeners) el.addEventListener?.(type, fn, opts);
+  if (options.captureWindowPaste) doc.addEventListener?.("paste", onDocumentPaste, false);
 
   return () => {
     disposed = true;
     dragDepth = 0;
-    el.removeEventListener?.("paste", onElementPaste, true);
-    el.removeEventListener?.("dragenter", onDragEnter);
-    el.removeEventListener?.("dragover", onDragOver);
-    el.removeEventListener?.("dragleave", onDragLeave);
-    el.removeEventListener?.("drop", onDrop);
-    if (options.captureWindowPaste) {
-      doc.removeEventListener?.("paste", onDocumentPaste, false);
-    }
+    for (const [type, fn, opts] of elementListeners) el.removeEventListener?.(type, fn, opts);
+    if (options.captureWindowPaste) doc.removeEventListener?.("paste", onDocumentPaste, false);
   };
 }
 
@@ -749,12 +575,9 @@ export function pickWebImages(
   onError?: (reason: ImageInputErrorReason) => void,
 ): Promise<PastedImageItem[]> {
   const g = getWebGlobal();
-  if (!g?.document || typeof g.FileReader !== "function") {
-    return Promise.resolve([]);
-  }
-  const doc = g.document;
-  const host = doc.body ?? doc.documentElement;
-  if (!host || typeof host.appendChild !== "function") {
+  const doc = g?.document;
+  const host = doc?.body ?? doc?.documentElement;
+  if (!g || !doc || typeof g.FileReader !== "function" || !host?.appendChild) {
     return Promise.resolve([]);
   }
 
@@ -764,11 +587,13 @@ export function pickWebImages(
     input.accept = "image/*";
     input.multiple = true;
     if (input.style) {
-      input.style.position = "fixed";
-      input.style.left = "-9999px";
-      input.style.top = "-9999px";
-      input.style.opacity = "0";
-      input.style.pointerEvents = "none";
+      Object.assign(input.style, {
+        position: "fixed",
+        left: "-9999px",
+        top: "-9999px",
+        opacity: "0",
+        pointerEvents: "none",
+      });
     }
 
     let settled = false;
@@ -779,208 +604,13 @@ export function pickWebImages(
       resolve(images);
     };
 
-    const onChange = () => {
-      const entries: Array<{ file: WebFile; mimeType: string }> = [];
-      const files = input.files;
-      if (files) {
-        for (let i = 0; i < files.length; i += 1) {
-          const file = files[i];
-          if (!file) continue;
-          const mimeType = inferImageMimeType(file);
-          if (mimeType) {
-            entries.push({ file, mimeType });
-          } else {
-            onError?.("unsupported");
-          }
-        }
-      }
-      if (entries.length === 0) {
-        finish([]);
-        return;
-      }
-      void convertFilesToPastedImages(g, entries, onError)
-        .then((imgs) => finish(imgs))
-        .catch(() => finish([]));
-    };
-
-    const onCancel = () => finish([]);
-
-    input.addEventListener?.("change", onChange);
-    input.addEventListener?.("cancel", onCancel);
+    input.addEventListener?.("change", () => {
+      const entries = collectImageEntriesFromFiles(input.files, () => onError?.("unsupported"));
+      if (entries.length === 0) return finish([]);
+      void convertFilesToPastedImages(g, entries, onError).then(finish, () => finish([]));
+    });
+    input.addEventListener?.("cancel", () => finish([]));
     host.appendChild?.(input);
     input.click?.();
   });
-}
-
-function clearAllHiddenMarkers(doc: WebDocument): void {
-  const marked = doc.querySelectorAll(HIDDEN_SELECTOR);
-  for (let i = 0; i < marked.length; i += 1) {
-    marked[i]?.removeAttribute(HIDDEN_ATTR);
-  }
-  const styleEl = doc.getElementById(STYLE_ELEMENT_ID);
-  styleEl?.remove?.();
-}
-
-function ensureHideStyle(doc: WebDocument): void {
-  if (doc.getElementById(STYLE_ELEMENT_ID)) return;
-  const container = doc.head ?? doc.documentElement;
-  if (!container || typeof container.appendChild !== "function") return;
-  const styleEl = doc.createElement("style");
-  styleEl.id = STYLE_ELEMENT_ID;
-  styleEl.textContent = `${HIDDEN_SELECTOR} { display: none !important; }`;
-  container.appendChild(styleEl);
-}
-
-function applyHiddenProjects(doc: WebDocument, spec: HiddenPinnedProjectsSpec): void {
-  const activeGroups = new Set<WebElement>();
-  const rows = doc.querySelectorAll(PROJECT_ROW_SELECTOR);
-
-  for (let i = 0; i < rows.length; i += 1) {
-    const row = rows[i];
-    if (!row) continue;
-    const testId = row.getAttribute("data-testid") ?? "";
-    if (!testId.startsWith(PROJECT_ROW_PREFIX)) continue;
-    const viewKey = testId.slice(PROJECT_ROW_PREFIX.length);
-    const groupEl = row.closest('[role="group"]');
-    if (!groupEl) continue;
-
-    activeGroups.add(groupEl);
-    const groupLabel = groupEl.getAttribute("aria-label") ?? "";
-    const hasVisibleWorkspaceRow = groupEl.querySelector(WORKSPACE_ROW_SELECTOR) !== null;
-
-    const shouldHide = shouldHideSidebarProjectGroup({
-      viewKey,
-      groupLabel,
-      hasVisibleWorkspaceRow,
-      spec,
-    });
-
-    if (shouldHide) {
-      if (groupEl.getAttribute(HIDDEN_ATTR) !== "1") {
-        groupEl.setAttribute(HIDDEN_ATTR, "1");
-      }
-    } else if (groupEl.getAttribute(HIDDEN_ATTR) !== null) {
-      groupEl.removeAttribute(HIDDEN_ATTR);
-    }
-  }
-
-  // Sweep any previously marked element that no longer corresponds to a matched project group
-  const marked = doc.querySelectorAll(HIDDEN_SELECTOR);
-  for (let i = 0; i < marked.length; i += 1) {
-    const el = marked[i];
-    if (el && !activeGroups.has(el)) {
-      el.removeAttribute(HIDDEN_ATTR);
-    }
-  }
-}
-
-const SIDEBAR_ANY_SELECTOR = '[data-testid^="sidebar-"]';
-
-function nodeMayTouchSidebar(el: WebElement | null | undefined): boolean {
-  if (!el || typeof el.getAttribute !== "function") return false;
-  const tid = el.getAttribute("data-testid");
-  if (tid && tid.startsWith("sidebar-")) return true;
-  if (typeof el.closest === "function" && el.closest(SIDEBAR_ANY_SELECTOR)) {
-    return true;
-  }
-  if (typeof el.querySelector === "function" && el.querySelector(SIDEBAR_ANY_SELECTOR)) {
-    return true;
-  }
-  return false;
-}
-
-function mutationsMayTouchSidebar(records: ArrayLike<WebMutationRecord>): boolean {
-  for (let i = 0; i < records.length; i += 1) {
-    const rec = records[i];
-    if (!rec) continue;
-    if (nodeMayTouchSidebar(rec.target)) return true;
-    if (rec.addedNodes) {
-      for (let j = 0; j < rec.addedNodes.length; j += 1) {
-        if (nodeMayTouchSidebar(rec.addedNodes[j])) return true;
-      }
-    }
-    if (rec.removedNodes) {
-      for (let j = 0; j < rec.removedNodes.length; j += 1) {
-        if (nodeMayTouchSidebar(rec.removedNodes[j])) return true;
-      }
-    }
-  }
-  return false;
-}
-
-function resolveSidebarObserveRoot(doc: WebDocument): WebElement | null {
-  const sidebarNodes = doc.querySelectorAll(SIDEBAR_ANY_SELECTOR);
-  if (sidebarNodes.length > 0) {
-    const first = sidebarNodes[0];
-    const semanticSidebar = first?.closest?.("aside, nav, [data-sidebar]");
-    if (semanticSidebar && semanticSidebar !== doc.body && semanticSidebar !== doc.documentElement) {
-      return semanticSidebar;
-    }
-  }
-  return doc.body ?? doc.documentElement ?? null;
-}
-
-/**
- * On Paseo Web & Electron Desktop, hides bottom-section sidebar project folders
- * whose workspaces are already pinned at the top and have no unpinned workspaces left.
- * Uses a data attribute + stylesheet rule so React inline style reconciliation cannot undo it.
- */
-export function mountHiddenSidebarProjectsObserver(
-  enabled: boolean,
-  spec: HiddenPinnedProjectsSpec,
-): () => void {
-  const g = getWebGlobal();
-  if (!g?.document) return () => {};
-  const doc = g.document;
-
-  const hasTargets = spec.viewKeys.size > 0 || spec.safeDisplayNames.size > 0;
-  if (!enabled || !hasTargets) {
-    clearAllHiddenMarkers(doc);
-    return () => {};
-  }
-
-  ensureHideStyle(doc);
-  if (!doc.hidden) {
-    applyHiddenProjects(doc, spec);
-  }
-
-  let timerId: ReturnType<typeof setTimeout> | null = null;
-  let disposed = false;
-
-  const scheduleApply = (records: ArrayLike<WebMutationRecord>) => {
-    if (disposed || doc.hidden) return;
-    if (records.length > 0 && !mutationsMayTouchSidebar(records)) return;
-    if (timerId !== null) {
-      clearTimeout(timerId);
-    }
-    timerId = setTimeout(() => {
-      timerId = null;
-      if (!disposed && !doc.hidden) {
-        applyHiddenProjects(doc, spec);
-      }
-    }, 200);
-  };
-
-  let observer: WebMutationObserver | null = null;
-  const observeRoot = resolveSidebarObserveRoot(doc);
-  if (observeRoot && typeof g.MutationObserver === "function") {
-    observer = new g.MutationObserver(scheduleApply);
-    observer.observe(observeRoot, {
-      childList: true,
-      subtree: true,
-      attributes: true,
-      attributeFilter: ["aria-label", "data-testid"],
-    });
-  }
-
-  return () => {
-    disposed = true;
-    if (timerId !== null) {
-      clearTimeout(timerId);
-      timerId = null;
-    }
-    observer?.disconnect();
-    observer = null;
-    clearAllHiddenMarkers(doc);
-  };
 }

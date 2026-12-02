@@ -14,7 +14,6 @@ import {
   buildRecentConversationContext,
   rewriteContextualIntent,
   searchMemoryGraph,
-  stripSystemIntentSuffix,
   type MemoryGraphFile,
 } from "../server/memory-graph.ts";
 import { BotStateStore } from "../server/storage.ts";
@@ -132,12 +131,6 @@ test("T-049: generic follow-up after live Gmail OAuth reply never gets hijacked 
   });
   assert.equal(ppRoute.decision, "route");
   assert.equal(ppRoute.targetCwd, "/tmp/travel-concierge");
-
-  // 5. stripSystemIntentSuffix utility cleanly strips legacy annotation suffixes
-  assert.equal(
-    stripSystemIntentSuffix("有没有什么链接的方式（关联对象：PP卡；所属项目：travel-concierge）"),
-    "有没有什么链接的方式",
-  );
 });
 
 test("T-049 supplement: buildRecentConversationContext filters acks, pins quoted msg, preserves 400-char diagnosis, and feeds L0 handoff", async () => {

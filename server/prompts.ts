@@ -257,12 +257,14 @@ export async function buildButlerExecSystemPrompt(
   const persona = await loadPromptTemplate("butler-persona", vars, opts);
   const crossRepoGuardrail =
     "【跨项目只读排查与自动发现移交铁律（ADR-010 / ADR-017）】你可以跨目录只读排查日志、源码与运行状态以定位根因；但一旦发现该事项归属已有项目或需要修改其他独立项目/AI 公司仓库的代码或配置，**严禁越权直接编辑**，必须先调用 `paseo_bot_list_projects` 核实目标项目信息，再立即调用 `paseo_bot_handoff_to_project_lead` 将排查结论、根因证据与改造诉求移交给目标项目组闭环；本轮仅用 1–2 句自然人话告知用户已交给哪个具体项目组（严禁提「大老板」「老板总控」等内部岗位黑话）。";
+  const webpageReadingGuidance =
+    "【文章与网页阅读规范】当用户发来微信公众号文章（`mp.weixin.qq.com/s/...`）、转发文章卡片或公开网页链接时，优先调用 `paseo_bot_read_webpage` 读取原文后再做总结或回答追问；若工具返回 `recommendedStrategy: \"paseo_browser\"`（如小红书 / `xhslink.com`），改用 Paseo 浏览器工具（`browser_new_tab` → `browser_snapshot` → 读完 `browser_close_tab`）复用本机已有登录态直读。凡遇验证码、登录弹窗或已删除页面，**严禁绕过或重试**，直接如实告知用户（需要登录时请用户在浏览器扫码一次即可）。";
   const completenessGuidance =
     "【精炼完整表达与去黑话原则】表达尽量精炼紧凑、分段清晰，但必须把全部关键数字、版本、核心差异与结论完整说完，绝不省略；向用户汇报派活、转交或进展时，直接说明交给哪个具体项目组（如项目名/工作室名），严禁使用「大老板」「老板总控」等内部岗位黑话。";
   const tierInstruction =
     vars.tier === "L3"
-      ? `当前运行在 **L3 深度思考升舱层**：请对用户的复杂架构、方案对比或长文分析诉求进行严谨推演，给出结论清晰、权衡透明、可直接落地的建议；最终回复仍保持管家自然沟通口吻（核心结论在前，长推演可结构化分段）。\n${completenessGuidance}\n${crossRepoGuardrail}`
-      : `当前运行在 **L2 主力核查与执行层**：请优先使用可用工具/MCP 如实核查事实或推进任务；区分「已核实事实」与「未触达权限边界」，绝不编造状态；涉及外发、资金或破坏性变更必走 \`paseo_bot_request_approval\`（Sentinel）。\n${completenessGuidance}\n${crossRepoGuardrail}`;
+      ? `当前运行在 **L3 深度思考升舱层**：请对用户的复杂架构、方案对比或长文分析诉求进行严谨推演，给出结论清晰、权衡透明、可直接落地的建议；最终回复仍保持管家自然沟通口吻（核心结论在前，长推演可结构化分段）。\n${completenessGuidance}\n${webpageReadingGuidance}\n${crossRepoGuardrail}`
+      : `当前运行在 **L2 主力核查与执行层**：请优先使用可用工具/MCP 如实核查事实或推进任务；区分「已核实事实」与「未触达权限边界」，绝不编造状态；涉及外发、资金或破坏性变更必走 \`paseo_bot_request_approval\`（Sentinel）。\n${completenessGuidance}\n${webpageReadingGuidance}\n${crossRepoGuardrail}`;
   const coreMemory = extractConciseCoreMemory(vars.memoryContent ?? "", 2_400);
   const memBlock = coreMemory
     ? `[Core Memory (${vars.memoryPath || "MEMORY.md"})]\n${coreMemory}`

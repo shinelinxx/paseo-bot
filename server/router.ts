@@ -7,14 +7,44 @@ import type {
   WishImageAttachment,
 } from "../shared/contracts";
 import { DEFAULT_BOT_SETTINGS, type BotSettings } from "../shared/settings.ts";
+import { canonicalizePathSync } from "./agent-cards.ts";
 import {
   cleanTaskTitle,
   extractMemoryWorkspaceHints,
   hasDirectSessionReferenceHint,
   routeDirectWishToSession,
+  truncateSafeMarkdown,
   type FollowUpRouteDecision,
   type RoutableAgentCandidate,
 } from "./intent.ts";
+
+export { truncateSafeMarkdown };
+
+export const PROACTIVE_FULL_MAX_CHARS = 1600;
+
+/**
+ * T-073: Format proactive / guard / delegated-completion bubble text for the single-stream UI
+ * (which no longer has an "Expand Details" button). Preserves full Markdown up to `maxChars`
+ * (~1600 chars) without slicing content into invisible `details`, and truncates strictly on
+ * Markdown-syntax-safe boundaries when exceeding the anti-flood ceiling.
+ */
+export function formatProactiveBubbleText(
+  rawText: string,
+  maxChars = PROACTIVE_FULL_MAX_CHARS,
+): { text: string; details?: string; truncated: boolean } {
+  const full = (rawText ?? "").trim().slice(0, 12_000);
+  if (!full) {
+    return { text: "已处理完毕。", truncated: false };
+  }
+  if (full.length <= maxChars) {
+    return { text: full, truncated: false };
+  }
+  return {
+    text: truncateSafeMarkdown(full, maxChars),
+    details: full,
+    truncated: true,
+  };
+}
 
 export type RoutingReason =
   | "explicit_override"
@@ -99,11 +129,12 @@ const DEEP_ANALYSIS_EXPLICIT_RE =
 const DEEP_ANALYSIS_LONG_INTENT_RE =
   /(?:分析|对比|方案|规划|设计|评估|架构|重构|权衡|推演|audit|analyze|compare|design|architecture|plan|trade-?off)/iu;
 
-const EXPLICIT_PATH_URL_CMD_RE = /(?:~\/|\/Users\/|\/home\/|https?:\/\/|`[^`]{3,}`)/iu;
+const EXPLICIT_PATH_URL_CMD_RE =
+  /(?:~\/|\/Users\/|\/home\/|https?:\/\/|mp\.weixin\.qq\.com\/s|xhslink\.com\/|xiaohongshu\.com\/|\[(?:微信|分享)文章卡片\]|`[^`]{3,}`)/iu;
 const TOOL_OR_ACTION_SIGNAL_RE =
   /(?:查一下|帮我查|查一查|核实|检查.*邮箱|看下.*邮件|查.*邮件|cloudflare|tunnel|\bssh\b|服务器|部署|更新.*代码|修复.*bug|跑一下测试|运行测试|整理收件箱|00-inbox|创建.*定时|新建.*规则|每天.*点|每隔?\s*\d+\s*(?:分钟|小时)|监听.*目录|webhook|子任务|工作区进度|汇总.*进度|生成今日汇总|整理工作区|整理会话|\bgithub\b|\bpr\b|\bcommit\b|git\s+(?:status|diff|log))/iu;
 const WORKSPACE_EXEC_VERB_RE =
-  /(?:检查|查看|看下|看看|整理|归档|修复|修改|更新|跑|运行|执行|同步|汇总|核对|排查|优化|清理|统计|报单|订单|草稿|派给|交给|委派|转交|派发|交由|分派|安排|推进|开发|实现|新增|增加|支持|加上|插个|处理|跟进|接入|重构|改造|调研|盘点|分析|评估|check|inspect|fix|update|run|sync|delegate|dispatch|assign|handoff|implement|add|build)/iu;
+  /(?:检查|查看|看下|看看|整理|归档|修复|修改|更新|跑|运行|执行|同步|汇总|核对|排查|优化|清理|统计|报单|订单|草稿|派给|交给|委派|转交|派发|交由|分派|安排|推进|开发|实现|新增|增加|支持|加上|插个|处理|跟进|接入|重构|改造|调研|研究|盘点|分析|评估|check|inspect|fix|update|run|sync|delegate|dispatch|assign|handoff|implement|add|build)/iu;
 
 const EXPLICIT_COMPANY_HANDOFF_RE =
   /(?:派给|交给|委派|转交|派发|交由|分派给?|(?:让|请|叫|找)\s*[^\n，,。]{1,24}?(?:总控|总舵|公司|工作室))/iu;
@@ -562,7 +593,11 @@ function extractAgentThinkingOptionId(agent: unknown): string | undefined {
 }
 
 function normalizeComparableCwd(raw: string): string {
-  const clean = raw.trim().replace(/\\/g, "/");
+  const trimmed = raw.trim();
+  const canonical = trimmed.startsWith("/") || /^[a-zA-Z]:[\\/]/.test(trimmed)
+    ? canonicalizePathSync(trimmed)
+    : trimmed;
+  const clean = canonical.replace(/\\/g, "/");
   return clean.length > 1 ? clean.replace(/\/+$/, "") : clean;
 }
 
@@ -774,24 +809,6 @@ export function evaluateWorkerTurnForStream(
   }
 
   return { shouldSync: true, reason: "first_wish_completion" };
-}
-
-function truncateSafeMarkdown(text: string, maxChars: number): string {
-  const clean = text.trim();
-  if (clean.length <= maxChars) return clean;
-  // Avoid slicing inside an inline Markdown link `[label](url)`
-  const linkRe = /\[[^\]\n]+\]\([^\s)]+\)/g;
-  let safeCut = maxChars - 1;
-  let m: RegExpExecArray | null;
-  while ((m = linkRe.exec(clean)) !== null) {
-    const start = m.index;
-    const end = start + m[0].length;
-    if (start < safeCut && end > safeCut) {
-      safeCut = start > 24 ? start : safeCut;
-      break;
-    }
-  }
-  return `${clean.slice(0, Math.max(1, safeCut)).trimEnd()}…`;
 }
 
 function isDanglingColonHeading(line: string): boolean {

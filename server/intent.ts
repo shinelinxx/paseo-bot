@@ -3,14 +3,9 @@ import path from "node:path";
 import type {
   ApprovalItem,
   FeedAction,
-  FeedFeedback,
-  FeedItem,
-  GovernanceLevel,
-  MissionDraft,
-  RoutineSuggestion,
-  TriggerKind,
   WishImageAttachment,
 } from "../shared/contracts";
+import { canonicalizePathSync } from "./agent-cards.ts";
 import { createShortId, expandHomePath, type PersistedBotState } from "./storage.ts";
 
 export function normalizeAgentImages(
@@ -464,262 +459,6 @@ export function inferWorkspaceAndWatchPath(
   return { cwd: resolvedDefault };
 }
 
-export function inferGovernance(intent: string): GovernanceLevel {
-  if (
-    /(发(?:送)?邮件|回复邮件|外发|下单|购买|支付|转账|删除|清空|推送到远端|git\s+push|deploy|send\s+email|purchase|delete)/i.test(
-      intent,
-    )
-  ) {
-    return "require_approval";
-  }
-  if (/(自动归档|自动整理|自动归类|直接整理进|autonomous)/i.test(intent)) {
-    return "autonomous";
-  }
-  return "notify";
-}
-
-function buildShortMissionName(intent: string, kind: TriggerKind, dailyTime?: string): string {
-  const cleaned = intent
-    .replace(/^(请|帮我|替我|麻烦|我希望|我想|设定|创建一个|新建)\s*/u, "")
-    .replace(/[。！!？?\s]+$/u, "")
-    .trim();
-  if (cleaned.length <= 22) {
-    return cleaned || "自动规则";
-  }
-  if (dailyTime && kind === "schedule") {
-    return `${dailyTime} · ${cleaned.slice(0, 16)}…`;
-  }
-  return `${cleaned.slice(0, 20)}…`;
-}
-
-export function draftMissionFromIntent(
-  intent: string,
-  defaultCwd: string,
-  knownWorkspaces: readonly { cwd: string; label: string }[] = [],
-  memoryContent = "",
-): MissionDraft {
-  const cleanIntent = intent.trim();
-  const { cwd, watchPath: inferredWatchPath } = inferWorkspaceAndWatchPath(
-    cleanIntent,
-    defaultCwd,
-    knownWorkspaces,
-    memoryContent,
-  );
-  const governance = inferGovernance(cleanIntent);
-  const dailyTime = extractDailyTime(cleanIntent);
-  const intervalSec = extractIntervalSec(cleanIntent);
-
-  const urlMatch = /(https?:\/\/[^\s,，。；;'"`]+)/i.exec(cleanIntent);
-  const backtickCmd = /`([^`]{3,160})`/.exec(cleanIntent);
-
-  let kind: TriggerKind = "schedule";
-  let watchPath: string | undefined;
-  let pollCommand: string | undefined;
-  let pollIntervalSec = intervalSec ?? 300;
-  let finalDailyTime: string | undefined;
-  let rationale = "";
-
-  if (/webhook|快捷指令|回调地址|外部推送|飞书机器人/i.test(cleanIntent)) {
-    kind = "webhook";
-    rationale = "识别为外部回调触发，将生成本机专属 Webhook 接收地址。";
-  } else if (urlMatch) {
-    kind = "poll_command";
-    pollCommand = urlMatch[1];
-    rationale = "识别到目标网址，先对比页面指纹，内容有变化时才调用模型处理。";
-  } else if (backtickCmd && !inferredWatchPath) {
-    kind = "poll_command";
-    pollCommand = backtickCmd[1].trim();
-    rationale = "识别到检测命令，输出无变化时不会消耗模型额度。";
-  } else if (
-    inferredWatchPath ||
-    /(监听|盯住.*目录|盯住.*文件夹|有新文件|有新笔记|新增文件|file\s*watch)/i.test(cleanIntent)
-  ) {
-    kind = "file_watch";
-    watchPath = inferredWatchPath ?? cwd;
-    rationale = "识别为目录监听，文件发生变动后自动防抖触发。";
-  } else if (dailyTime) {
-    kind = "schedule";
-    finalDailyTime = dailyTime;
-    pollIntervalSec = 3600;
-    rationale = `将在每天 ${dailyTime} 定时运行检查。`;
-  } else {
-    kind = "schedule";
-    if (!intervalSec) {
-      finalDailyTime = "09:00";
-      pollIntervalSec = 3600;
-      rationale = "未指定具体时间，默认安排在每天 09:00 运行（可在下方修改）。";
-    } else {
-      rationale = `每 ${Math.round(pollIntervalSec / 60) || 1} 分钟检查一次，无变化时不打扰。`;
-    }
-  }
-
-  const name = buildShortMissionName(cleanIntent, kind, finalDailyTime);
-
-  const composedPrompt = [
-    `任务目标：${cleanIntent}`,
-    ``,
-    `执行要求：`,
-    `1. 如果没有任何新增内容、异常或需要关注的进展，立即调用 \`paseo_bot_report_outcome\`（\`level: "silent"\`）退出，不要发送无意义提醒。`,
-    `2. 如果有实质变化或待处理事项，先用简短几句话给出结论，再通过 \`paseo_bot_report_outcome\`（\`level: "notify"\`）附上 1~2 个常用后续操作按钮（\`actions\`）。`,
-    governance === "require_approval"
-      ? `3. 涉及外发邮件/消息、资金或不可逆修改时，不要直接执行，必须调用 \`paseo_bot_request_approval\` 并提供完整的待执行内容预览（\`payloadPreview\`）等待用户确认。`
-      : `3. 涉及外发或高风险修改时，请调用 \`paseo_bot_request_approval\` 先交由用户确认。`,
-  ].join("\n");
-
-  const triggerLabel =
-    kind === "file_watch"
-      ? `监听目录 ${watchPath}`
-      : kind === "webhook"
-        ? "本地 Webhook 回调触发"
-        : kind === "poll_command"
-          ? `每 ${pollIntervalSec} 秒检测 ${pollCommand}`
-          : finalDailyTime
-            ? `每天 ${finalDailyTime} 定时运行`
-            : `每 ${Math.round(pollIntervalSec / 60)} 分钟运行`;
-
-  const govLabel =
-    governance === "require_approval"
-      ? "执行前需确认"
-      : governance === "autonomous"
-        ? "自动执行并汇总结果"
-        : "有变化时发送提醒";
-
-  return {
-    name,
-    description: cleanIntent,
-    kind,
-    governance,
-    executionTarget: "scout_helper",
-    cwd,
-    watchPath,
-    pollCommand,
-    pollIntervalSec,
-    dailyTime: finalDailyTime,
-    debounceMs: 4500,
-    cooldownSec: kind === "webhook" ? 10 : 60,
-    prompt: composedPrompt,
-    humanSummary: `${triggerLabel} · ${govLabel}`,
-    rationale,
-  };
-}
-
-export function computeRoutineSuggestions(
-  state: Pick<PersistedBotState, "dismissedSuggestionIds" | "workers" | "triggers"> &
-    Partial<PersistedBotState>,
-  homeCwd: string,
-): RoutineSuggestion[] {
-  const resolvedHome = expandHomePath(homeCwd);
-  const dismissed = new Set(state.dismissedSuggestionIds ?? []);
-  const suggestions: RoutineSuggestion[] = [];
-
-  const cwdCounts = new Map<string, { count: number; samples: string[] }>();
-  for (const w of state.workers) {
-    if (!w.cwd) continue;
-    const norm = path.resolve(expandHomePath(w.cwd));
-    const entry = cwdCounts.get(norm) ?? { count: 0, samples: [] };
-    entry.count += 1;
-    if (entry.samples.length < 3) entry.samples.push(w.title);
-    cwdCounts.set(norm, entry);
-  }
-
-  for (const [cwd, info] of cwdCounts.entries()) {
-    if (info.count < 2) continue;
-    const hasActiveTrigger = state.triggers.some(
-      (t) => t.enabled && path.resolve(expandHomePath(t.cwd)) === cwd,
-    );
-    if (hasActiveTrigger) continue;
-
-    const baseName = path.basename(cwd) || cwd;
-    const sugId = `sug_cwd_${baseName.toLowerCase().replace(/[^a-z0-9_-]/g, "_")}`;
-    if (dismissed.has(sugId)) continue;
-
-    const draft = draftMissionFromIntent(
-      `每天 09:00 检查 ${cwd} 目录近期状态与待办事项（参考近期任务：${info.samples[0] ?? baseName}）`,
-      resolvedHome,
-    );
-    suggestions.push({
-      id: sugId,
-      title: `为「${baseName}」添加每日自动检查`,
-      reason: `近期你在 ${baseName} 多次手动运行了任务（如“${info.samples[0]}”），可以设为每日定时自动跟进。`,
-      cwd,
-      suggestedKind: draft.kind,
-      dailyTime: draft.dailyTime,
-      watchPath: draft.watchPath,
-      pollCommand: draft.pollCommand,
-      pollIntervalSec: draft.pollIntervalSec,
-      governance: draft.governance ?? "notify",
-      prompt: draft.prompt,
-    });
-    if (suggestions.length >= 2) return suggestions;
-  }
-
-  if (state.triggers.length === 0 && suggestions.length === 0) {
-    const sugId = "sug_starter_kb_inbox";
-    if (!dismissed.has(sugId)) {
-      const watchTarget = path.join(resolvedHome, "00-Inbox");
-      suggestions.push({
-        id: sugId,
-        title: "自动整理 00-Inbox 新笔记",
-        reason: "监听 00-Inbox 目录下的新增草稿，自动归类整理并更新索引，平时无新文件时不打扰。",
-        cwd: resolvedHome,
-        suggestedKind: "file_watch",
-        watchPath: watchTarget,
-        governance: "autonomous",
-        prompt: [
-          "检测到知识库 `00-Inbox/` 目录有文件变动。",
-          "1. 若无实质新草稿，调用 `paseo_bot_report_outcome` (`level: 'silent'`) 直接退出。",
-          "2. 若有新草稿，按仓库 `AGENTS.md` 规范整理归档并更新索引，完成后发送简短结果提醒。",
-        ].join("\n"),
-      });
-    }
-  }
-
-  return suggestions.slice(0, 2);
-}
-
-export function applyFeedCurationMutation(
-  draft: PersistedBotState,
-  input: {
-    feedId: string;
-    feedback: FeedFeedback;
-    ruleNote?: string;
-    muteTrigger?: boolean;
-  },
-  nowIso = new Date().toISOString(),
-): { targetFeed?: FeedItem; updatedTriggerName?: string } {
-  const cleanNote = input.ruleNote?.trim();
-  const found = draft.feed.find((f) => f.id === input.feedId);
-  if (!found) return {};
-
-  found.feedback = input.feedback;
-  if (cleanNote) found.feedbackNote = cleanNote;
-  if (input.feedback === "down") {
-    found.unread = false;
-  }
-  const targetFeed: FeedItem = { ...found };
-  let updatedTriggerName: string | undefined;
-
-  if (input.feedback === "down" && found.triggerId) {
-    const trg = draft.triggers.find((t) => t.id === found.triggerId);
-    if (trg) {
-      if (input.muteTrigger) {
-        trg.enabled = false;
-      } else {
-        const nextRule =
-          cleanNote ||
-          `减少与「${found.title.slice(0, 32)}」类似的低优先级提醒，仅在有明确待处理事项时通知`;
-        if (!trg.noiseRules.includes(nextRule)) {
-          trg.noiseRules = [...trg.noiseRules.slice(-9), nextRule];
-        }
-      }
-      trg.updatedAt = nowIso;
-      updatedTriggerName = trg.name;
-    }
-  }
-
-  return { targetFeed, updatedTriggerName };
-}
-
 export function applyApprovalResolutionMutation(
   draft: PersistedBotState,
   input: {
@@ -745,21 +484,6 @@ export function applyApprovalResolutionMutation(
   }
   const target: ApprovalItem = { ...found };
   let promotedTriggerName: string | undefined;
-
-  // Sync any corresponding Inbox feed card so "待确认：..." doesn't stay unread/stale after decision
-  for (const f of draft.feed) {
-    if (
-      f.approvalId === found.id ||
-      (f.level === "approval_required" && f.title === `待确认：${found.title}`)
-    ) {
-      f.unread = false;
-      f.level = "notify";
-      f.title =
-        input.decision === "approved"
-          ? `已确认：${found.title}`
-          : `已拒绝：${found.title}`;
-    }
-  }
 
   // Sync inline approval message in single-stream messages
   for (const m of draft.messages ?? []) {
@@ -811,148 +535,98 @@ export function cleanTaskTitle(raw: string): string {
     .trim();
 }
 
-const EXPLICIT_FULL_LENGTH_REQUEST_RE =
-  /(?:全文|完整版|完整报告|详细报告|展开全部|不要折叠|别折叠|完整列出|逐条列出|列出全部|full\s*report|full\s*text|unabridged)/iu;
+/**
+ * T-073: Markdown-syntax-safe truncation that NEVER slices inside `[label](url)` links,
+ * inline `` `code` `` spans, or leaves unclosed `**bold**` markers dangling.
+ * Prefers natural paragraph/sentence boundaries outside protected Markdown spans.
+ */
+export function truncateSafeMarkdown(text: string, maxChars: number): string {
+  const clean = (text ?? "").trim();
+  if (clean.length <= maxChars) return clean;
 
-export function isExplicitFullLengthRequest(prompt: string | null | undefined): boolean {
-  return EXPLICIT_FULL_LENGTH_REQUEST_RE.test((prompt ?? "").trim());
-}
+  // Collect protected spans: inline Markdown links `[label](url)` and inline code `` `code` ``
+  const protectedSpans: Array<{ start: number; end: number }> = [];
+  const protectedRe = /\[[^\]\n]+\]\([^\s)]+\)|`[^`\n]+`/g;
+  let m: RegExpExecArray | null;
+  while ((m = protectedRe.exec(clean)) !== null) {
+    protectedSpans.push({ start: m.index, end: m.index + m[0].length });
+  }
 
-const FILE_LIST_LINE_RE =
-  /^\s*(?:[-*•]|\d+\.)\s+.*(?:\.(?:ts|tsx|js|jsx|mjs|cjs|py|md|json|yaml|yml|toml|sh|css|html|go|rs)\b|\/[A-Za-z0-9._-]+\/[A-Za-z0-9._-]+|file:\/\/)/i;
+  const findContainingSpan = (pos: number): { start: number; end: number } | undefined =>
+    protectedSpans.find((s) => pos > s.start && pos < s.end);
 
-function truncatePreviewSingleLine(line: string, maxChars: number): string {
-  if (line.length <= maxChars) return line;
-  const candidate = line.slice(0, maxChars);
-  const minBreak = Math.max(40, Math.floor(maxChars * 0.55));
+  let safeCut = Math.max(1, maxChars - 1);
+  const containing = findContainingSpan(safeCut);
+  if (containing) {
+    safeCut = containing.start > 16 ? containing.start : safeCut;
+  }
+
+  const minBreak = Math.max(24, Math.floor(maxChars * 0.55));
   let bestBreak = -1;
-  for (let i = candidate.length - 1; i >= minBreak; i -= 1) {
-    if (/[。！？!?;；]/.test(candidate[i])) {
-      bestBreak = i + 1;
-      break;
-    }
-  }
-  if (bestBreak >= minBreak) {
-    return candidate.slice(0, bestBreak).trimEnd();
-  }
-  for (let i = candidate.length - 1; i >= minBreak; i -= 1) {
-    if (/[，,、\s]/.test(candidate[i])) {
+
+  // 1. Prefer paragraph / newline / sentence boundary outside protected spans
+  for (let i = safeCut; i >= minBreak; i -= 1) {
+    if (findContainingSpan(i)) continue;
+    const ch = clean[i - 1];
+    if (ch === "\n" || /[。！？!?；;]/.test(ch)) {
       bestBreak = i;
       break;
     }
   }
-  const body = (bestBreak >= minBreak ? candidate.slice(0, bestBreak) : candidate)
-    .replace(/[\s，,、:：;；\-—]+$/u, "")
-    .trimEnd();
-  return body ? `${body}…` : candidate.trimEnd();
-}
 
-export function splitReplyIntoPreviewAndDetails(
-  rawText: string,
-  maxPreviewChars = 220,
-  maxPreviewLines = 4,
-  opts?: { preserveFull?: boolean },
-): { summary: string; details?: string } {
-  const full = rawText.trim().slice(0, 12_000);
-  if (!full) {
-    return { summary: "处理完成。" };
-  }
-
-  if (opts?.preserveFull) {
-    return { summary: full };
-  }
-
-  const allLines = full.split("\n");
-  const hasTable = allLines.some((l) => /^\s*\|.*\|\s*$/.test(l));
-  const hasCodeFence = allLines.some((l) => l.trim().startsWith("```"));
-  let fileListCount = 0;
-  for (const l of allLines) {
-    if (FILE_LIST_LINE_RE.test(l)) fileListCount += 1;
-  }
-  const hasLongFileList = fileListCount >= 3;
-  const nonEmptyCount = allLines.filter((l) => l.trim().length > 0).length;
-
-  if (
-    full.length <= maxPreviewChars &&
-    nonEmptyCount <= maxPreviewLines &&
-    !hasTable &&
-    !hasCodeFence &&
-    !hasLongFileList
-  ) {
-    return { summary: full };
-  }
-
-  const previewLines: string[] = [];
-  let charTotal = 0;
-  let nonEmptyPicked = 0;
-  let inCodeFence = false;
-  let consecutiveFileLines = 0;
-
-  for (const line of allLines) {
-    const trimmed = line.trim();
-    if (trimmed.startsWith("```")) {
-      inCodeFence = !inCodeFence;
-      if (nonEmptyPicked > 0) break;
-      continue;
-    }
-    if (inCodeFence) continue;
-
-    // Defer markdown tables and long file checklists to details so first screen stays light
-    if (/^\s*\|.*\|\s*$/.test(line) && nonEmptyPicked > 0) {
-      break;
-    }
-    if (FILE_LIST_LINE_RE.test(line)) {
-      consecutiveFileLines += 1;
-      if (hasLongFileList && consecutiveFileLines >= 2 && nonEmptyPicked > 0) {
+  // 2. Fallback to clause / whitespace boundary outside protected spans
+  if (bestBreak < minBreak) {
+    for (let i = safeCut; i >= minBreak; i -= 1) {
+      if (findContainingSpan(i)) continue;
+      const ch = clean[i - 1];
+      if (/[，,、\s]/.test(ch)) {
+        bestBreak = i - 1;
         break;
       }
+    }
+  }
+
+  let cut = bestBreak >= minBreak ? bestBreak : safeCut;
+  // Double-check we did not land inside a protected span or on an unclosed `[`
+  const afterSpan = findContainingSpan(cut);
+  if (afterSpan && afterSpan.start > 16) {
+    cut = afterSpan.start;
+  }
+
+  let body = clean
+    .slice(0, Math.max(1, cut))
+    .replace(/[\s，,、:：;；\-—]+$/u, "")
+    .trimEnd();
+
+  // Strip any trailing dangling unclosed Markdown link opener like `[PR` or `[label](`
+  body = body.replace(/\[[^\]\n]*(?:\]\([^)\s]*)?$/u, "").trimEnd();
+  body = body.replace(/[\s，,、:：;；\-—]+$/u, "").trimEnd();
+
+  // Balance inline code backticks (strip trailing lone backtick opener)
+  const backtickCount = (body.match(/`/g) ?? []).length;
+  if (backtickCount % 2 === 1) {
+    const lastTick = body.lastIndexOf("`");
+    if (lastTick >= 0) {
+      body = body.slice(0, lastTick).trimEnd();
+    }
+  }
+
+  // Balance `**bold**` markers: if odd count, either drop trailing lone `**` or close cleanly
+  const boldMatches = [...body.matchAll(/\*\*/g)];
+  if (boldMatches.length % 2 === 1) {
+    const lastBoldIdx = boldMatches[boldMatches.length - 1].index ?? -1;
+    if (lastBoldIdx >= body.length - 4) {
+      body = body.slice(0, lastBoldIdx).trimEnd();
     } else {
-      consecutiveFileLines = 0;
-    }
-
-    if (trimmed.length === 0) {
-      if (previewLines.length > 0) previewLines.push("");
-      continue;
-    }
-    if (/^---+$/.test(trimmed)) continue;
-
-    // Handle single oversized paragraph/line gracefully within soft cap
-    const remaining = maxPreviewChars - charTotal;
-    if (line.length > remaining && nonEmptyPicked === 0) {
-      previewLines.push(truncatePreviewSingleLine(line, maxPreviewChars));
-      nonEmptyPicked += 1;
-      charTotal = maxPreviewChars;
-      break;
-    }
-    if (charTotal + line.length > maxPreviewChars && nonEmptyPicked > 0) {
-      break;
-    }
-
-    previewLines.push(line);
-    charTotal += line.length + 1;
-    nonEmptyPicked += 1;
-    if (nonEmptyPicked >= maxPreviewLines || charTotal >= maxPreviewChars) {
-      break;
+      const endsSentence = /[。！？!?]$/.test(body);
+      return endsSentence ? `${body}**` : `${body}…**`;
     }
   }
 
-  const preview = previewLines.join("\n").trim();
-  if (!preview) {
-    const fallbackLine = truncatePreviewSingleLine(
-      allLines.find((l) => l.trim().length > 0 && !l.trim().startsWith("```")) ?? full,
-      maxPreviewChars,
-    );
-    return fallbackLine.length < full.length - 12
-      ? { summary: fallbackLine, details: full }
-      : { summary: full };
+  if (!body) {
+    return `${clean.slice(0, Math.max(1, maxChars - 1)).trimEnd()}…`;
   }
-  if (!hasTable && !hasCodeFence && !hasLongFileList && preview.length >= full.length - 24) {
-    return { summary: full };
-  }
-  return {
-    summary: preview,
-    details: full,
-  };
+  return /[。！？!?…]$/.test(body) ? body : `${body}…`;
 }
 
 const RETROSPECTIVE_HEADING_RE =
@@ -1100,7 +774,7 @@ export interface ParsedRosterCoordinator {
 
 function normalizeCoordinatorCwd(raw: string): string {
   if (!raw?.trim()) return "";
-  return path.resolve(expandHomePath(raw.trim()));
+  return canonicalizePathSync(expandHomePath(raw.trim()));
 }
 
 function cleanRosterRoleTitle(raw: string): string {
@@ -1620,19 +1294,6 @@ export function hasDirectSessionReferenceHint(text: string): boolean {
     DIRECT_LABELED_SESSION_RE.test(text) ||
     DIRECT_UUID_RE.test(text) ||
     DIRECT_WORKSPACE_TITLE_RE.test(text)
-  );
-}
-
-/**
- * Fast regex pre-check for whether a wish explicitly references an existing session
- * (conversation://, session/agent ID prefix, UUID, or quoted workspace title).
- * Used to skip expensive agents.list + workspaces.list IPC calls for ordinary wishes.
- */
-export function hasDirectSessionReference(text: string): boolean {
-  if (!text) return false;
-  return (
-    extractSessionIdHints(text).length > 0 ||
-    extractWorkspaceTitleHints(text).length > 0
   );
 }
 

@@ -1,7 +1,48 @@
+import fsSync from "node:fs";
 import fs from "node:fs/promises";
 import path from "node:path";
 import { z } from "zod";
 import { tokenizeBilingual } from "./memory-graph.ts";
+
+/**
+ * Resolve a filesystem path to its canonical on-disk casing and symlink target
+ * (e.g. unifying `/workspace/DemoGateway` and `/workspace/demogateway` on case-insensitive APFS/NTFS).
+ * Falls back cleanly to `path.resolve` if the path does not exist on disk.
+ */
+export async function canonicalizePath(rawPath: string): Promise<string> {
+  return canonicalizePathSync(rawPath);
+}
+
+export function canonicalizePathSync(rawPath: string): string {
+  const resolved = path.resolve(rawPath);
+  try {
+    return typeof fsSync.realpathSync.native === "function"
+      ? fsSync.realpathSync.native(resolved)
+      : fsSync.realpathSync(resolved);
+  } catch {
+    return resolved;
+  }
+}
+
+function escapeRegExp(raw: string): string {
+  return raw.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+}
+
+/**
+ * Match a project/company keyword against a lowercased query:
+ * - Pure ASCII identifiers use Latin word boundaries (`(?<![a-z0-9])...(?![a-z0-9])`),
+ *   which naturally matches CJK-embedded tokens without spaces (e.g. `一下acme可能`)
+ *   while preventing false substring hits inside longer Latin words.
+ * - Non-ASCII / mixed terms use standard substring matching.
+ */
+function matchesQueryTerm(queryLower: string, termLower: string): boolean {
+  if (!termLower) return false;
+  if (/^[a-z0-9][a-z0-9._-]*$/i.test(termLower)) {
+    const re = new RegExp(`(?<![a-z0-9])${escapeRegExp(termLower)}(?![a-z0-9])`, "i");
+    return re.test(queryLower);
+  }
+  return queryLower.includes(termLower);
+}
 
 export const AGENT_CARD_HIGH_CONFIDENCE = 0.72;
 export const AGENT_CARD_MIN_MARGIN = 0.18;
@@ -125,11 +166,14 @@ export class AgentCardRegistry {
   /**
    * T-058: Look up a single workspace's `.company/agent-card.json` using the shared
    * mtime hot cache without evicting other cached workspaces.
+   * T-069: Canonicalizes on-disk path casing/symlinks so macOS/Windows case variants
+   * resolve to the same physical workspace.
    */
   async getCard(workspaceCwd: string): Promise<LoadedAgentCard | null> {
     const clean = (workspaceCwd ?? "").trim();
     if (!clean) return null;
-    return this.loadCardForNormalizedCwd(path.resolve(clean));
+    const canonical = await canonicalizePath(clean);
+    return this.loadCardForNormalizedCwd(canonical);
   }
 
   async discover(workspaceCwds: readonly string[]): Promise<LoadedAgentCard[]> {
@@ -137,7 +181,7 @@ export class AgentCardRegistry {
     for (const rawCwd of workspaceCwds) {
       const clean = (rawCwd ?? "").trim();
       if (!clean) continue;
-      normalizedSet.add(path.resolve(clean));
+      normalizedSet.add(await canonicalizePath(clean));
     }
 
     // Evict stale workspaces no longer in the known list
@@ -294,12 +338,27 @@ export function scoreAgentCards(input: {
       .split(/[·•\-—/()（）\s]+/)
       .map((s) => s.trim())
       .filter((s) => s.length >= 3);
+    let explicitProjectBoostApplied = false;
     for (const part of companyParts) {
-      if (queryLower.includes(part.toLowerCase())) {
+      if (matchesQueryTerm(queryLower, part.toLowerCase())) {
         matchedTags.push(part);
         rawTagScore += 0.52;
+        explicitProjectBoostApplied = true;
         break;
       }
+    }
+    // T-069: Explicit directory basename mention (e.g. CJK-embedded Latin project name like
+    // "研究一下mytool可能...") boosts tagScore even if the card's company title is Chinese-only.
+    const baseNameRaw = path.basename(loaded.cwd).trim();
+    const baseNameLower = baseNameRaw.toLowerCase();
+    if (
+      !explicitProjectBoostApplied &&
+      baseNameLower.length >= 4 &&
+      !GENERIC_TAG_STOPWORDS.has(baseNameLower) &&
+      matchesQueryTerm(queryLower, baseNameLower)
+    ) {
+      matchedTags.push(baseNameRaw);
+      rawTagScore += 0.52;
     }
     const tagScore = Math.min(0.64, rawTagScore);
 
@@ -331,7 +390,6 @@ export function scoreAgentCards(input: {
 
     // 3. M9 memory-graph 1-hop project/entity boost
     let memoryGraphScore = 0;
-    const baseNameLower = path.basename(loaded.cwd).toLowerCase();
     const companyLower = card.company.toLowerCase();
     const hitsProject = projectKeysLower.some(
       (pk) =>
@@ -643,19 +701,19 @@ export function shouldAcceptL1SuggestedCwd(input: {
     return { accepted: true, reason: "missing_input" };
   }
 
-  const normSuggested = path.resolve(cleanSuggested);
+  const normSuggested = canonicalizePathSync(cleanSuggested);
   const queryLower = cleanQuery.toLowerCase();
   const baseLower = path.basename(normSuggested).toLowerCase();
 
   // If the user explicitly mentioned the path or directory basename, honor it.
   if (
     queryLower.includes(normSuggested.toLowerCase()) ||
-    (baseLower.length >= 3 && queryLower.includes(baseLower))
+    (baseLower.length >= 3 && matchesQueryTerm(queryLower, baseLower))
   ) {
     return { accepted: true, reason: "explicit_user_mention" };
   }
 
-  const targetCard = input.cards.find((c) => path.resolve(c.cwd) === normSuggested);
+  const targetCard = input.cards.find((c) => canonicalizePathSync(c.cwd) === normSuggested);
   if (!targetCard) {
     return { accepted: true, reason: "no_agent_card" };
   }
@@ -673,7 +731,7 @@ export function shouldAcceptL1SuggestedCwd(input: {
     query: cleanQuery,
     cards: input.cards,
   });
-  const targetCand = stage1.candidates.find((c) => path.resolve(c.cwd) === normSuggested);
+  const targetCand = stage1.candidates.find((c) => canonicalizePathSync(c.cwd) === normSuggested);
   if (!targetCand) {
     return { accepted: false, reason: "missing_card_candidate" };
   }

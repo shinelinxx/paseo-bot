@@ -1,4 +1,5 @@
 import { execFile, spawn } from "node:child_process";
+import crypto from "node:crypto";
 import fs from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
@@ -6,6 +7,7 @@ import { promisify } from "node:util";
 import type {
   EventSensorAvailability,
   EventSensorKind,
+  EventSensorMode,
   EventSensorState,
 } from "../shared/contracts";
 
@@ -94,6 +96,7 @@ export function createDefaultEventSensors(): EventSensorState[] {
     id: def.id,
     kind: def.kind,
     name: def.name,
+    mode: "poll",
     enabled: false,
     pollIntervalSec: def.pollIntervalSec,
     availability: "unconfigured",
@@ -143,11 +146,13 @@ export function normalizeEventSensorState(
     raw.availability === "ready" || raw.availability === "unconfigured" || raw.availability === "error"
       ? raw.availability
       : "unconfigured";
+  const mode: EventSensorMode = raw.mode === "webhook" ? "webhook" : "poll";
 
   return {
     id: raw.id,
     kind: raw.kind,
     name: raw.name,
+    mode,
     enabled: typeof raw.enabled === "boolean" ? raw.enabled : false,
     pollIntervalSec,
     availability,
@@ -1012,3 +1017,144 @@ export const BUILTIN_SENSOR_ADAPTERS: ReadonlyMap<EventSensorKind, EventSensorAd
   [gmailSensorAdapter.kind, gmailSensorAdapter],
   [qqEmailSensorAdapter.kind, qqEmailSensorAdapter],
 ]);
+
+export const MAX_WEBHOOK_EMAIL_SNIPPET_CHARS = 1_200;
+export const MAX_WEBHOOK_EMAIL_BODY_BYTES = 64 * 1024;
+export const WEBHOOK_SENSOR_READY_NOTE = "Webhook 实时推送（零轮询，等待上游邮件转发）";
+export const WEBHOOK_SENSOR_UNCONFIGURED_NOTE = "请先开启本地 Webhook 并配置鉴权密钥";
+
+export interface WebhookEmailIngestPayload {
+  sensorId?: string;
+  id?: string;
+  from: string;
+  to?: string;
+  subject: string;
+  snippet: string;
+  date?: string;
+  linkUrl?: string;
+  labels?: string[];
+}
+
+/**
+ * T-065: Constant-time secret verification for `POST /api/sensors/email`.
+ * Prefers `webhookSecret`, falling back to `channelBridgeInboundToken` when `webhookSecret` is empty.
+ * Fails closed with 503 when neither secret is configured.
+ */
+export function verifyWebhookEmailSecret(
+  authHeader: string | undefined,
+  secretHeader: string | undefined,
+  secrets: { webhookSecret?: string; channelBridgeInboundToken?: string },
+): { ok: boolean; statusCode: 200 | 401 | 503; error?: string } {
+  const expected =
+    (secrets.webhookSecret ?? "").trim() || (secrets.channelBridgeInboundToken ?? "").trim();
+  if (!expected) {
+    return { ok: false, statusCode: 503, error: "Webhook secret is not configured" };
+  }
+
+  let candidate = "";
+  const rawAuth = (authHeader ?? "").trim();
+  if (/^bearer\s+/i.test(rawAuth)) {
+    candidate = rawAuth.replace(/^bearer\s+/i, "").trim();
+  } else if (secretHeader && secretHeader.trim()) {
+    candidate = secretHeader.trim();
+  }
+  if (!candidate) {
+    return { ok: false, statusCode: 401, error: "Unauthorized" };
+  }
+
+  const expectedDigest = crypto.createHash("sha256").update(expected, "utf8").digest();
+  const actualDigest = crypto.createHash("sha256").update(candidate, "utf8").digest();
+  if (!crypto.timingSafeEqual(expectedDigest, actualDigest)) {
+    return { ok: false, statusCode: 401, error: "Unauthorized" };
+  }
+  return { ok: true, statusCode: 200 };
+}
+
+/**
+ * T-065: Deterministic idempotency key for inbound webhook emails when upstream omits `id`.
+ */
+export function computeWebhookEmailId(input: {
+  id?: string;
+  from: string;
+  subject: string;
+  date?: string;
+  snippet: string;
+}): string {
+  const rawId = typeof input.id === "string" ? input.id.trim() : "";
+  if (rawId) {
+    return rawId.slice(0, 160);
+  }
+  const basis = `${input.from.trim()}\n${input.subject.trim()}\n${(input.date ?? "").trim()}\n${input.snippet.trim().slice(0, 120)}`;
+  const hash = crypto.createHash("sha256").update(basis, "utf8").digest("hex").slice(0, 24);
+  return `wh_${hash}`;
+}
+
+const FORWARDING_CONFIRM_SENDER_RE =
+  /(?:forwarding-noreply@google\.com|mail-noreply@google\.com)/iu;
+const FORWARDING_CONFIRM_SUBJECT_RE =
+  /(?:forwarding\s+confirmation|gmail\s+forwarding|转发确认|确认转发|自动转发确认|邮件转发验证|confirm\s+forwarding)/iu;
+
+/**
+ * T-065: Fast-path detector for email forwarding confirmation emails (e.g. Gmail Forwarding Confirmation)
+ * so they bypass L0 OTP/noreply filters and L1 ignore risk and immediately notify the user.
+ */
+export function isEmailForwardingConfirmation(
+  event: Pick<SensorMailEvent, "from" | "subject" | "snippet">,
+): boolean {
+  const from = (event.from ?? "").trim();
+  const subject = (event.subject ?? "").trim();
+  const snippet = (event.snippet ?? "").trim();
+  if (FORWARDING_CONFIRM_SENDER_RE.test(from)) {
+    if (
+      from.toLowerCase().includes("forwarding-noreply@google.com") ||
+      FORWARDING_CONFIRM_SUBJECT_RE.test(`${subject}\n${snippet}`)
+    ) {
+      return true;
+    }
+  }
+  return FORWARDING_CONFIRM_SUBJECT_RE.test(subject);
+}
+
+/**
+ * T-065: Build a clear, actionable short bubble for email forwarding confirmation emails,
+ * extracting any confirmation code and/or HTTPS confirmation link.
+ */
+export function buildForwardingConfirmationBubble(
+  sensorName: string,
+  event: SensorMailEvent,
+  userName?: string,
+): { text: string; details: string } {
+  const combined = `${event.subject}\n${event.snippet}`;
+  const codeMatch =
+    /(?:confirmation\s+code|确认码|验证码|确认编号)[：:\s#]*([0-9]{6,10})/iu.exec(combined) ??
+    /\(#([0-9]{6,10})\)/.exec(event.subject);
+  const urlMatch = /https:\/\/[^\s<>)"'\]）]+/iu.exec(event.snippet);
+  const confirmCode = codeMatch?.[1];
+  const confirmUrl = urlMatch?.[0] || event.linkUrl;
+
+  const greeting = userName?.trim() ? `${userName.trim()}，` : "";
+  const parts: string[] = [
+    `${greeting}收到 **${sensorName}** 的转发确认邮件，需要你完成最后一步激活：`,
+  ];
+  if (confirmCode) {
+    parts.push(`确认码：**${confirmCode}**`);
+  }
+  if (confirmUrl && /^https?:\/\//i.test(confirmUrl)) {
+    parts.push(`[点击确认激活转发](${confirmUrl})`);
+  }
+  if (!confirmCode && !confirmUrl) {
+    parts.push(`主题：「${event.subject || "邮箱转发确认"}」，请查看邮件完成确认。`);
+  }
+
+  return {
+    text: parts.join("\n"),
+    details: [
+      `发件人：${event.from || "未知"}`,
+      `主题：${event.subject || "无主题"}`,
+      event.date ? `时间：${event.date}` : "",
+      event.snippet ? `摘要：${event.snippet.slice(0, 600)}` : "",
+    ]
+      .filter(Boolean)
+      .join("\n"),
+  };
+}

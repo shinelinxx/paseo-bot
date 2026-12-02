@@ -1,6 +1,5 @@
 import {
   openExternalUrl,
-  useRpc,
   type PluginScreenProps,
 } from "@getpaseo/plugin/client";
 import { copyText, Icon, Markdown, useToast } from "@getpaseo/plugin/client/ui";
@@ -15,16 +14,13 @@ import {
   Text,
   View,
 } from "react-native";
-import {
-  executeFeedActionRpc,
-  type ChatInlineLink,
-  type ChatMessage,
-  type ChatMessageImage,
-  type FeedAction,
+import type {
+  ChatInlineLink,
+  ChatMessage,
+  ChatMessageImage,
 } from "../shared/contracts";
 import type { TranslateFn } from "./ConsoleModals";
 import { isDarkSurfaceColor } from "./helpers";
-import { getSelectedConsoleProvider } from "./store";
 
 type PluginTheme = PluginScreenProps["theme"];
 
@@ -314,99 +310,6 @@ export const ThinkingDots = memo(function ThinkingDots({
   return <NativeThinkingDots color={color} />;
 });
 
-const BubbleQuickActions = memo(function BubbleQuickActions({
-  messageId,
-  actions,
-  theme,
-  t,
-  onOpenAgent,
-}: {
-  messageId: string;
-  actions: readonly FeedAction[];
-  theme: PluginTheme;
-  t: TranslateFn;
-  onOpenAgent: (agentId: string) => void;
-}) {
-  const toast = useToast();
-  const executeFeedAction = useRpc(executeFeedActionRpc);
-  const [busyActionId, setBusyActionId] = useState<string | null>(null);
-
-  const handleQuickAction = useCallback(
-    async (act: FeedAction) => {
-      if (act.targetAgentId) {
-        onOpenAgent(act.targetAgentId);
-        return;
-      }
-      if (busyActionId || act.executedAt || !messageId) return;
-      setBusyActionId(act.id);
-      try {
-        const res = await executeFeedAction({
-          feedId: messageId,
-          actionId: act.id,
-          fallbackProvider: getSelectedConsoleProvider() || undefined,
-        });
-        toast.show(res.message, { variant: res.ok ? "success" : "info" });
-        if (res.agentId) {
-          onOpenAgent(res.agentId);
-        }
-      } catch (err) {
-        toast.error(err instanceof Error ? err.message : String(err));
-      } finally {
-        setBusyActionId(null);
-      }
-    },
-    [busyActionId, executeFeedAction, messageId, onOpenAgent, toast],
-  );
-
-  return (
-    <View style={styles.quickActionsRow}>
-      {actions.map((act) => {
-        const done = Boolean(act.executedAt);
-        return (
-          <Pressable
-            key={act.id}
-            accessibilityRole="button"
-            disabled={done || busyActionId !== null}
-            onPress={() => void handleQuickAction(act)}
-            style={[
-              styles.quickActionPill,
-              {
-                borderColor: theme.colors.border,
-                backgroundColor: theme.colors.surface1,
-                opacity: busyActionId === act.id ? 0.6 : 1,
-              },
-            ]}
-          >
-            <Icon
-              name={
-                done
-                  ? "Check"
-                  : act.targetAgentId
-                    ? "ArrowUpRight"
-                    : "Sparkles"
-              }
-              size={11}
-              color={done ? theme.colors.statusSuccess : theme.colors.accent}
-            />
-            <Text
-              style={[
-                styles.quickActionText,
-                {
-                  color: done
-                    ? theme.colors.foregroundMuted
-                    : theme.colors.foreground,
-                },
-              ]}
-            >
-              {done ? t("doneActionPrefix", { label: act.label }) : act.label}
-            </Text>
-          </Pressable>
-        );
-      })}
-    </View>
-  );
-});
-
 function extractSupplementalLinks(
   text: string,
   explicitLinks: readonly ChatInlineLink[],
@@ -511,11 +414,6 @@ export const ChatBubble = memo(function ChatBubble({
     [theme.colors.surface0],
   );
 
-  const hasDistinctDetails = Boolean(
-    message.details &&
-      message.details.trim().length > 0 &&
-      message.details.trim() !== message.text.trim(),
-  );
   const isQuietRow = message.role === "system" ||
     message.kind === "memory_update" || message.kind === "status_note";
 
@@ -614,8 +512,7 @@ export const ChatBubble = memo(function ChatBubble({
       targetAgentUri &&
       [...message.text.matchAll(MARKDOWN_LINK_RE)].some((match) => match[2] === targetAgentUri),
   );
-  const needsSessionJumpFallback =
-    message.kind === "proactive" || hasDistinctDetails;
+  const needsSessionJumpFallback = message.kind === "proactive";
   const showDirectSessionLink = Boolean(
     cleanAgentId &&
       !isAckOrThinking &&
@@ -623,28 +520,6 @@ export const ChatBubble = memo(function ChatBubble({
       !alreadyLinkedInSupplemental &&
       !alreadyLinkedInlineOnWeb,
   );
-  const hasAnyRenderedAgentLink =
-    showDirectSessionLink || alreadyLinkedInSupplemental || alreadyLinkedInlineOnWeb;
-
-  const restrainedQuickActions = useMemo(() => {
-    if (message.role !== "assistant") return [];
-    const raw = message.quickActions ?? [];
-    if (raw.length === 0) return [];
-    return raw
-      .filter((a) => {
-        if (a.kind === "snooze") return false;
-        if (
-          hasAnyRenderedAgentLink &&
-          cleanAgentId &&
-          a.targetAgentId?.trim() === cleanAgentId
-        ) {
-          return false;
-        }
-        return true;
-      })
-      .slice(0, 2);
-  }, [cleanAgentId, hasAnyRenderedAgentLink, message.quickActions, message.role]);
-
 
   // 1. Quiet system / memory update / status note row
   if (isQuietRow) {
@@ -842,16 +717,6 @@ export const ChatBubble = memo(function ChatBubble({
           </Pressable>
         ) : null}
       </View>
-
-      {restrainedQuickActions.length > 0 ? (
-        <BubbleQuickActions
-          messageId={message.id}
-          actions={restrainedQuickActions}
-          theme={theme}
-          t={t}
-          onOpenAgent={onOpenAgent}
-        />
-      ) : null}
     </View>
   );
 });

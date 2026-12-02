@@ -37,7 +37,6 @@ import type { RelativeTimeLabels } from "./helpers";
 import { messages } from "./i18n";
 import { ManagementDrawer } from "./ManagementDrawer";
 import {
-  consumeRequestedConsoleTab,
   consumeRequestedDrawerSection,
   setSelectedConsoleProvider,
   useBotSelector,
@@ -414,8 +413,7 @@ export function BotConsoleScreen({ theme, layout, params, navigation }: PluginSc
 
   useEffect(() => {
     const reqSection = consumeRequestedDrawerSection();
-    const reqTab = consumeRequestedConsoleTab();
-    const resolved = reqSection ?? mapParamToSection(params.drawer, reqTab ?? params.tab);
+    const resolved = reqSection ?? mapParamToSection(params.drawer, params.tab);
     if (resolved) {
       setDrawerSection(resolved);
       setDrawerMounted(true);
@@ -539,8 +537,6 @@ export function BotConsoleScreen({ theme, layout, params, navigation }: PluginSc
         <CreateOrEditMissionModal
           editingTrigger={missionModal.editingTrigger}
           editingSchedule={missionModal.editingSchedule}
-          existingTriggers={slice.triggers}
-          existingNativeSchedules={slice.nativeSchedules}
           knownWorkspaces={slice.knownWorkspaces}
           theme={theme}
           t={t}

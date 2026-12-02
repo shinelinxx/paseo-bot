@@ -10,6 +10,7 @@ import {
 import { createShortId } from "./storage.ts";
 import type { ProactiveEngine } from "./engine.ts";
 import { readNativeScheduleFromDisk } from "./schedules.ts";
+import { readWebpage } from "./webpage-reader.ts";
 
 const BOT_HEALTH_SCHEDULE_NAME = "Paseo Bot 自身健康巡检与自愈修复";
 
@@ -764,20 +765,61 @@ export function registerBotAgentTools(
     },
   });
 
+  const readWebpageTool = defineAgentTool({
+    name: "paseo_bot_read_webpage",
+    description:
+      "Read a public webpage or WeChat Official Account article (`mp.weixin.qq.com/s/...`) and return clean structured title, author, publish time, and body text. Enforces SSRF protection and never bypasses captchas or login walls; for login-gated sites (such as Xiaohongshu / `xhslink.com`), returns `recommendedStrategy: 'paseo_browser'` to guide using Paseo browser tools.",
+    input: z.object({
+      url: z.string().min(1).describe("Public http(s) URL to read"),
+      maxChars: z
+        .number()
+        .int()
+        .min(500)
+        .max(40_000)
+        .optional()
+        .describe("Optional max body characters to return (default 12000)"),
+    }),
+    async execute(input) {
+      const result = await readWebpage(input.url, {
+        maxChars: input.maxChars,
+      });
+      return {
+        isError: !result.ok && result.status !== "login_required" && result.status !== "captcha_blocked" && result.status !== "deleted",
+        text: result.message,
+        structuredContent: result,
+      };
+    },
+  });
+
+  // T-064 & T-070b: Keep high-priority cross-project discovery, handoff, Sentinel approval,
+  // and webpage/article reading tools first (8 tools total) so host/CLI tool-budget caps
+  // never truncate them on resident `butler-general` sessions.
+  const butlerGeneralTools = [
+    listProjectsTool,
+    handoffToProjectLeadTool,
+    requestApprovalTool,
+    readWebpageTool,
+    delegateTaskTool,
+    memoryReadTool,
+    memoryWriteTool,
+    reportOutcomeTool,
+  ];
+
   const fullTools = [
+    listProjectsTool,
+    handoffToProjectLeadTool,
+    requestApprovalTool,
+    readWebpageTool,
+    delegateTaskTool,
+    reportOutcomeTool,
+    memoryReadTool,
+    memoryWriteTool,
+    selfWakeTool,
     createTriggerTool,
     listTriggersTool,
     updateTriggerTool,
     updateSensorTool,
     deleteTriggerTool,
-    selfWakeTool,
-    delegateTaskTool,
-    listProjectsTool,
-    handoffToProjectLeadTool,
-    reportOutcomeTool,
-    requestApprovalTool,
-    memoryReadTool,
-    memoryWriteTool,
     tidySessionsTool,
   ];
 
@@ -867,8 +909,13 @@ export function registerBotAgentTools(
     const hasCompanyLabels = hasAiCompanyLabels(request.labels);
     const isCompanyLead = isCompanyLeadSessionRequest(request.labels, reqTitle);
     const reqAgentId = (request as unknown as { agentId?: string }).agentId;
+    const persistedGeneralId = engine.store.get().generalAgentId;
+    const isGeneralConcierge =
+      role === "butler-general" ||
+      Boolean(reqAgentId && persistedGeneralId && reqAgentId === persistedGeneralId);
     const isTrackedBotSession = Boolean(
       !role &&
+        !isGeneralConcierge &&
         (Boolean(request.labels["paseo-bot/tracked"]) ||
           (reqAgentId &&
             engine.store
@@ -876,34 +923,40 @@ export function registerBotAgentTools(
               .workers.some((w) => w.agentId === reqAgentId && w.status !== "archived"))),
     );
     if (role === "butler-l1") {
+      const existingNames = new Set(request.tools.map((t) => t.name));
+      const missingL1Tools = butlerL1Tools.filter((t) => !existingNames.has(t.name));
       return {
         ...request,
-        tools: [...request.tools, ...butlerL1Tools],
+        tools: [...request.tools, ...missingL1Tools],
       };
     }
 
     if (role === "scout") {
+      const existingNames = new Set(request.tools.map((t) => t.name));
+      const missingScoutTools = scoutTools.filter((t) => !existingNames.has(t.name));
       return {
         ...request,
-        tools: [...request.tools, ...scoutTools],
+        tools: [...request.tools, ...missingScoutTools],
       };
     }
 
-    if (role === "chief" || role === "butler-general" || role === "butler-exec") {
+    if (role === "chief" || isGeneralConcierge || role === "butler-exec") {
       const settings = engine.getSettings();
       const memPath = settings.memoryFilePath;
       const [memory, snap] = await Promise.all([
-        engine.store.readMemory(memPath),
-        engine.getSnapshot({ includeMemory: false }),
+        engine.store.readMemory(memPath).catch(() => ""),
+        engine.getSnapshot({ includeMemory: false }).catch(() => null),
       ]);
       let activeSchedules = 0;
-      for (const s of snap.nativeSchedules) if (s.status === "active") activeSchedules += 1;
       let activeTriggers = 0;
-      for (const t of snap.triggers) if (t.enabled) activeTriggers += 1;
       let runningWorkers = 0;
-      for (const w of snap.workers) if (w.status === "running") runningWorkers += 1;
       let pendingApprovals = 0;
-      for (const a of snap.approvals) if (a.status === "pending") pendingApprovals += 1;
+      if (snap) {
+        for (const s of snap.nativeSchedules) if (s.status === "active") activeSchedules += 1;
+        for (const t of snap.triggers) if (t.enabled) activeTriggers += 1;
+        for (const w of snap.workers) if (w.status === "running") runningWorkers += 1;
+        for (const a of snap.approvals) if (a.status === "pending") pendingApprovals += 1;
+      }
       const activeSummary = [
         `Unified Paseo Schedules: ${activeSchedules}`,
         `Event/Diff Triggers: ${activeTriggers}`,
@@ -911,21 +964,25 @@ export function registerBotAgentTools(
         `Pending Sentinel Approvals: ${pendingApprovals}`,
       ].join(" | ");
 
+      const roleTools = isGeneralConcierge ? butlerGeneralTools : fullTools;
+      const existingNames = new Set(request.tools.map((t) => t.name));
+      const missingRoleTools = roleTools.filter((t) => !existingNames.has(t.name));
+
       return {
         ...request,
-        tools: [...request.tools, ...fullTools],
+        tools: [...request.tools, ...missingRoleTools],
         appendSystemPrompt: [
           ...(request.appendSystemPrompt ?? []),
           ...(mergedPromptBlock ? [mergedPromptBlock] : []),
           [
             `[Paseo Bot Live State] ${activeSummary}`,
-            `Note: All \`paseo_bot_*\` tools belong to the \`paseo\` MCP server (if a tool such as \`paseo_bot_create_trigger\` is lazy-loaded in your harness, call it via \`call_mcp_tool\` with ServerName="paseo" — no need to inspect plugin source files). Tiered model policy: L1=${settings.fastProvider}, L2=${settings.execProvider}, L3=${settings.deepProvider}.`,
-            ...(role === "butler-general"
+            `Note: All \`paseo_bot_*\` tools belong to the \`paseo\` MCP server (if a tool such as \`paseo_bot_handoff_to_project_lead\` is lazy-loaded in your harness, call it via \`call_mcp_tool\` with ServerName="paseo" — no need to inspect plugin source files). Tiered model policy: L1=${settings.fastProvider}, L2=${settings.execProvider}, L3=${settings.deepProvider}.`,
+            ...(isGeneralConcierge
               ? [
                   `[General Concierge Role] You are the resident general concierge (\`butler-general\`). When an inquiry turns out to belong to an existing project or requires modifying an external repository, first call \`paseo_bot_list_projects\` to identify the exact target project, then immediately call \`paseo_bot_handoff_to_project_lead\` and reply in 1-2 concise sentences naming that specific project group.`,
                 ]
               : []),
-            ...(role === "chief" || role === "butler-general"
+            ...(role === "chief" || isGeneralConcierge
               ? [`[Persistent Memory (${memPath})]\n${memory.slice(0, 6000)}`]
               : []),
           ].join("\n\n"),

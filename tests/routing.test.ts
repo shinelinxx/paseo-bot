@@ -417,7 +417,7 @@ test("Legacy state.json loads with zero crash, migrates non-silent feed ascendin
     assert.equal(loaded.chiefAgentId, "agt_chief_old");
     assert.equal(loaded.l1AgentId, null);
     assert.equal(loaded.triggers.length, 1);
-    assert.equal(loaded.feed.length, 3); // Legacy feed preserved intact
+    assert.equal(loaded.feed.length, 0); // T-076: legacy feed pruned after one-time migration to messages
     assert.equal(loaded.approvals.length, 1);
     assert.equal(loaded.routingTelemetry.l0Hits, 0);
 
@@ -1330,9 +1330,10 @@ test("T-004A ADR-004 dev noise gate: skips placeholders/company intermediate/rep
     assert.equal(store.get().messages.length, 2);
     const releaseBubble = store.get().messages[1];
     assert.equal(releaseBubble.kind, "proactive");
-    assert.ok(releaseBubble.text.length <= 220);
+    // T-073: Normal release reports (<=1600 chars) are preserved complete in main bubble without chopping into invisible details
+    assert.ok(releaseBubble.text.length <= 1600);
     assert.match(releaseBubble.text, /v0\.4\.0.*已正式发布上线/);
-    assert.equal(releaseBubble.details, releaseReport);
+    assert.equal(releaseBubble.text, releaseReport);
     assert.ok(
       releaseBubble.links.some(
         (l) => l.url === "paseo://agent/agt_company_lead" && l.kind === "agent",
@@ -1717,7 +1718,7 @@ test("T-008A: stopped reload guard, reconcileOrphanThinkingAcks self-healing, L2
     const snap = await engine2.getSnapshot();
     const parsed = BotSnapshotSchema.parse(snap);
     assert.deepEqual(parsed.feed, []);
-    assert.equal(store2.get().feed.length, 50); // Disk state.feed untouched!
+    assert.equal(store2.get().feed.length, 0); // T-076: legacy feed no longer persisted to disk
 
     assert.equal(parsed.messages.length, 20);
     assert.equal(parsed.messages[0]?.id, "m_45");
@@ -2031,24 +2032,6 @@ test("Warm L1 & Chief session reuse validates latest provider/model/thinking con
     assert.equal(turn5.agentId, "agt_3");
     assert.equal(turn5.modelUsed, "antigravity/gemini-4-hydrogen");
 
-    // Case C: Shared Chief session also rebuilds when chiefProvider changes
-    const chief1 = await engine.ensureChiefBot();
-    assert.equal(chief1.created, true);
-    assert.equal(chief1.modelUsed, "antigravity/gemini-4-carbon");
-    const chief1Reuse = await engine.ensureChiefBot();
-    assert.equal(chief1Reuse.created, false);
-    assert.equal(chief1Reuse.agentId, chief1.agentId);
-
-    (engine as unknown as { settings: typeof currentSettings }).settings = {
-      ...currentSettings,
-      fastProvider: "antigravity/gemini-4-hydrogen",
-      chiefProvider: "antigravity/gemini-4-neon",
-    };
-    const chief2 = await engine.ensureChiefBot();
-    assert.equal(chief2.created, true);
-    assert.notEqual(chief2.agentId, chief1.agentId);
-    assert.equal(chief2.modelUsed, "antigravity/gemini-4-neon");
-
     await engine.stop();
   } finally {
     await fs.rm(tmpDir, { recursive: true, force: true });
@@ -2057,7 +2040,7 @@ test("Warm L1 & Chief session reuse validates latest provider/model/thinking con
 
 test("AI Company Coordinator ('总控') discovery & direct routing across chat, delegateTask, submitWish, and multi-hop pipeline sync", async () => {
   // 1. Roster parser handles all real agent-company v2/v3 `.company/roster.md` formats
-  const moneyPrinterRoster = [
+  const demoStudioRoster = [
     "# 岗位通讯录（Roster v3）",
     "> 由 **总控调度** 统管",
     "| 岗位 / 部门 | 模型 | 权限 | Agent ID | 岗位手册 | 职责 | 状态 |",
@@ -2065,18 +2048,18 @@ test("AI Company Coordinator ('总控') discovery & direct routing across chat, 
     "| **总控调度**（总控） | `antigravity/gemini-4-neon` (`high`) | `accept-edits` | `16b004bb-cb8c-4398-89b0-f06e01869a33` | `.company/roles/lead.md` | 拆单调度 | 待命就绪 |",
     "| **情报与渠道研发部** | `antigravity/gemini-4-carbon` | `full-access` | `adf70541-34c9-4858-94bd-80fa622f6cc7` | `.company/roles/intel-dev.md` | 研发 | 待命就绪 |",
   ].join("\n");
-  assert.deepEqual(parseCompanyCoordinatorFromRoster(moneyPrinterRoster), {
+  assert.deepEqual(parseCompanyCoordinatorFromRoster(demoStudioRoster), {
     agentId: "16b004bb-cb8c-4398-89b0-f06e01869a33",
     roleTitle: "总控调度",
   });
 
-  const cardConciergeRoster = [
+  const demoConciergeRoster = [
     "> 由 **首席管家（总控）** 统管",
     "| 部门 / 岗位 | 模型 | 权限 | Agent ID | 岗位手册 | 状态 |",
     "|---|---|---|---|---|---|",
     "| **首席管家（总控）** | `antigravity/gemini-4-neon` | `accept-edits` | `1c6b968a-eaa2-4071-9017-fd5cc962a237` | `.company/roles/lead.md` | 运行中 |",
   ].join("\n");
-  assert.deepEqual(parseCompanyCoordinatorFromRoster(cardConciergeRoster), {
+  assert.deepEqual(parseCompanyCoordinatorFromRoster(demoConciergeRoster), {
     agentId: "1c6b968a-eaa2-4071-9017-fd5cc962a237",
     roleTitle: "首席管家（总控）",
   });
@@ -2824,22 +2807,15 @@ test("Bot-spawned Chief & Wish stay background: true while Delegated Workers are
 
     (engine as unknown as { paseo: unknown }).paseo = fakePaseo;
 
-    // 1. ensureChiefBot
-    await engine.ensureChiefBot({ reset: true });
-    // 2. submitWish (sync path)
-    await engine.submitWish({ wish: "检查一下今日状态", cwd: tmpDir, asyncLaunch: false });
-    // 3. delegateTask (local standalone worker)
+    // 1. delegateTask (local standalone worker)
     await engine.delegateTask({ title: "本地排查", cwd: tmpDir, prompt: "Inspect logs", isolation: "local" });
-    // 4. delegateTask (worktree standalone worker)
+    // 2. delegateTask (worktree standalone worker)
     await engine.delegateTask({ title: "隔离实验", cwd: tmpDir, prompt: "Run experiment", isolation: "worktree" });
 
-    assert.equal(createdAgents.length, 4);
-    // Chief & Wish stay hidden in background
-    assert.equal(createdAgents[0]!.background, true, "ensureChiefBot should stay background: true");
-    assert.equal(createdAgents[1]!.background, true, "submitWish should stay background: true");
+    assert.equal(createdAgents.length, 2);
     // Delegated Workers (local & worktree) stay visible in sidebar Tasks
-    assert.equal(createdAgents[2]!.background, false, "delegateTask (local) should be visible in sidebar (background: false)");
-    assert.equal(createdAgents[3]!.background, false, "delegateTask (worktree) should be visible in sidebar (background: false)");
+    assert.equal(createdAgents[0]!.background, false, "delegateTask (local) should be visible in sidebar (background: false)");
+    assert.equal(createdAgents[1]!.background, false, "delegateTask (worktree) should be visible in sidebar (background: false)");
     assert.equal(createdWorkspaces.length, 1);
     assert.equal(createdWorkspaces[0]!.background, undefined);
   } finally {

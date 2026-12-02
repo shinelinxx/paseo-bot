@@ -29,19 +29,6 @@ export function getDefaultLocalTimezone(): string {
   return "Asia/Shanghai";
 }
 
-export function extractSimpleDailyTimeFromCron(cronExpr?: string): string | undefined {
-  if (!cronExpr) return undefined;
-  const parts = cronExpr.trim().split(/\s+/);
-  if (parts.length !== 5) return undefined;
-  const [minStr, hourStr, dom, mon, dow] = parts;
-  if (dom !== "*" || mon !== "*" || dow !== "*") return undefined;
-  if (!/^\d{1,2}$/.test(minStr) || !/^\d{1,2}$/.test(hourStr)) return undefined;
-  const min = Number.parseInt(minStr, 10);
-  const hour = Number.parseInt(hourStr, 10);
-  if (min < 0 || min > 59 || hour < 0 || hour > 23) return undefined;
-  return `${String(hour).padStart(2, "0")}:${String(min).padStart(2, "0")}`;
-}
-
 export function resolveScheduleCadenceArgs(input: {
   cron?: string;
   dailyTime?: string;

@@ -5,8 +5,7 @@ import type {
   BotSummary,
   ChatMessage,
   ChatMessageImage,
-  FeedFeedback,
-  FeedItem,
+  EventSensorState,
   KnownWorkspace,
   ListChatMessagesOutput,
   MemoryEdge,
@@ -26,8 +25,6 @@ export interface DraftImageAttachment {
   sizeBytes?: number;
 }
 
-export type BotConsoleTab = "inbox" | "approvals" | "missions" | "workers";
-export type BotInboxFilterMode = "all" | "unread" | "running" | "attention";
 export type ManagementDrawerSection =
   | "rules"
   | "approvals"
@@ -74,8 +71,6 @@ let currentSnapshot: BotSnapshot = EMPTY_SNAPSHOT;
 type SnapshotStatus = "loading" | "retrying" | "ready";
 let snapshotStatus: SnapshotStatus = "loading";
 let historyBeforeId: string | undefined;
-let requestedTab: BotConsoleTab | null = null;
-let requestedInboxFilter: BotInboxFilterMode | null = null;
 let requestedDrawerSection: ManagementDrawerSection | null = null;
 let selectedConsoleProvider: string | null = null;
 let deepThinkEnabled = false;
@@ -83,25 +78,16 @@ let pendingChatSends = 0;
 let wishDraftText = "";
 let wishDraftImages: DraftImageAttachment[] = [];
 
-interface PendingOptimisticWish {
-  item: FeedItem;
-  createdAtMs: number;
-  confirmedFeedId?: string;
-}
-
 interface PendingOptimisticChatMessage {
   item: ChatMessage;
   createdAtMs: number;
   confirmedMessageId?: string;
 }
 
-const OPTIMISTIC_WISH_TTL_MS = 30_000;
 const OPTIMISTIC_CHAT_TTL_MS = 45_000;
 const MAX_LOCAL_IMAGE_PREVIEW_CACHE = 32;
 
-let optimisticWishSeq = 0;
 let optimisticChatSeq = 0;
-const pendingOptimisticWishes = new Map<string, PendingOptimisticWish>();
 const pendingOptimisticChatMessages = new Map<string, PendingOptimisticChatMessage>();
 const localMessageImagePreviews = new Map<string, ChatMessageImage[]>();
 
@@ -139,34 +125,6 @@ function hydrateLocalMessageImages(messages: ChatMessage[]): ChatMessage[] {
     return { ...msg, images };
   });
   return mutated ? next : messages;
-}
-
-function mergePendingOptimisticFeed(serverFeed: FeedItem[]): FeedItem[] {
-  if (pendingOptimisticWishes.size === 0) return serverFeed;
-  const now = Date.now();
-  const stillPending: FeedItem[] = [];
-  for (const [optId, entry] of pendingOptimisticWishes) {
-    const matchedById =
-      Boolean(entry.confirmedFeedId) &&
-      serverFeed.some((f) => f.id === entry.confirmedFeedId);
-    const matchedByContent =
-      !matchedById &&
-      serverFeed.some((f) => {
-        if (!f.inProgress || f.summary !== entry.item.summary) return false;
-        const ts = Date.parse(f.createdAt);
-        return Number.isFinite(ts) && ts >= entry.createdAtMs - 10_000;
-      });
-    const expired = now - entry.createdAtMs > OPTIMISTIC_WISH_TTL_MS;
-    if (matchedById || matchedByContent || expired) {
-      pendingOptimisticWishes.delete(optId);
-    } else {
-      stillPending.push(entry.item);
-    }
-  }
-  if (stillPending.length === 0) return serverFeed;
-  // Newest optimistic items first
-  stillPending.reverse();
-  return [...stillPending, ...serverFeed];
 }
 
 function mergePendingOptimisticChatMessages(serverMessages: ChatMessage[]): ChatMessage[] {
@@ -552,7 +510,7 @@ export function setLiveBotSnapshot(next: BotSnapshot): void {
     prev.nativeSchedules ?? [],
     next.nativeSchedules ?? [],
   );
-  const feed = reconcileById(prev.feed, mergePendingOptimisticFeed(next.feed));
+  const feed = reconcileById(prev.feed, next.feed);
   const approvals = reconcileById(prev.approvals, next.approvals);
   const workers = reconcileById(prev.workers, next.workers);
   const routineSuggestions = reconcileById(
@@ -634,36 +592,6 @@ export function setLiveBotSnapshot(next: BotSnapshot): void {
     beacon,
   };
   emitBotStore();
-}
-
-export function isFeedItemNeedsAttention(
-  item: FeedItem,
-  opts?: { resolvedApprovalIds?: ReadonlySet<string>; nowMs?: number },
-): boolean {
-  if (item.level === "silent") return false;
-  if (item.inProgress) return false;
-  if (item.feedback === "down") return false;
-  if (item.snoozedUntil) {
-    const snoozeTs = Date.parse(item.snoozedUntil);
-    const nowMs = opts?.nowMs ?? Date.now();
-    if (Number.isFinite(snoozeTs) && snoozeTs > nowMs) {
-      return false;
-    }
-  }
-  if (item.level === "approval_required") {
-    if (item.approvalId && opts?.resolvedApprovalIds?.has(item.approvalId)) {
-      return false;
-    }
-    return true;
-  }
-  if (item.level === "error") {
-    return Boolean(item.unread);
-  }
-  const actions = item.actions ?? [];
-  if (actions.length > 0) {
-    return !actions.some((a) => Boolean(a.executedAt));
-  }
-  return false;
 }
 
 function recomputeDerivedSnapshot(next: BotSnapshot): BotSnapshot {
@@ -840,202 +768,6 @@ export function optimisticUpdateButlerProfile(input: {
   emitBotStore();
 }
 
-export function optimisticAddWishFeed(wishText: string, imageCount = 0): string {
-  const clean = wishText.trim();
-  const compact = clean.replace(/\s+/g, " ");
-  const imageTag =
-    imageCount <= 0 ? "" : imageCount === 1 ? "[附 1 张图片]" : `[附 ${imageCount} 张图片]`;
-  const previewTitle = compact
-    ? compact.slice(0, 26) + (compact.length > 26 ? "…" : "")
-    : imageCount === 1
-      ? "图片任务"
-      : `${imageCount} 张图片任务`;
-  const summary = clean ? (imageTag ? `${clean}\n\n${imageTag}` : clean) : imageTag;
-  const nowMs = Date.now();
-  optimisticWishSeq += 1;
-  const id = `opt_wish_${nowMs}_${optimisticWishSeq}`;
-  const item: FeedItem = {
-    id,
-    createdAt: new Date(nowMs).toISOString(),
-    level: "wish",
-    title: `正在处理：${previewTitle}`,
-    summary,
-    actions: [],
-    inProgress: true,
-    unread: false,
-  };
-  pendingOptimisticWishes.set(id, { item, createdAtMs: nowMs });
-  const prev = currentSnapshot;
-  currentSnapshot = {
-    ...prev,
-    feed: [item, ...prev.feed],
-  };
-  emitBotStore();
-  return id;
-}
-
-export function confirmOptimisticWishFeed(optimisticId: string, serverFeedId?: string): void {
-  const entry = pendingOptimisticWishes.get(optimisticId);
-  if (!entry) return;
-  if (serverFeedId) {
-    entry.confirmedFeedId = serverFeedId;
-    if (currentSnapshot.feed.some((f) => f.id === serverFeedId)) {
-      pendingOptimisticWishes.delete(optimisticId);
-      const nextFeed = currentSnapshot.feed.filter((f) => f.id !== optimisticId);
-      currentSnapshot = recomputeDerivedSnapshot({ ...currentSnapshot, feed: nextFeed });
-      emitBotStore();
-    }
-  }
-}
-
-export function rollbackOptimisticWishFeed(optimisticId: string): void {
-  pendingOptimisticWishes.delete(optimisticId);
-  const prev = currentSnapshot;
-  if (!prev.feed.some((f) => f.id === optimisticId)) return;
-  const nextFeed = prev.feed.filter((f) => f.id !== optimisticId);
-  currentSnapshot = recomputeDerivedSnapshot({ ...prev, feed: nextFeed });
-  emitBotStore();
-}
-
-export function optimisticExecuteFeedAction(
-  feedId: string,
-  opts?: { actionId?: string; markInProgress?: boolean },
-): () => void {
-  const prev = currentSnapshot;
-  const target = prev.feed.find((f) => f.id === feedId);
-  if (!target) return () => {};
-
-  const prevUnread = target.unread;
-  const prevInProgress = target.inProgress;
-  const prevCreatedAt = target.createdAt;
-  const actionId = opts?.actionId;
-  const prevActionExecutedAt = actionId
-    ? target.actions.find((a) => a.id === actionId)?.executedAt
-    : undefined;
-
-  const nowIso = new Date().toISOString();
-  const nextFeed = prev.feed.map((f) => {
-    if (f.id !== feedId) return f;
-    const nextActions = actionId
-      ? f.actions.map((a) => (a.id === actionId ? { ...a, executedAt: nowIso } : a))
-      : f.actions;
-    return {
-      ...f,
-      unread: false,
-      inProgress: opts?.markInProgress ? true : f.inProgress,
-      createdAt: opts?.markInProgress ? nowIso : f.createdAt,
-      actions: nextActions,
-    };
-  });
-
-  currentSnapshot = recomputeDerivedSnapshot({ ...prev, feed: nextFeed });
-  emitBotStore();
-
-  let rolledBack = false;
-  return () => {
-    if (rolledBack) return;
-    rolledBack = true;
-    const curr = currentSnapshot;
-    if (!curr.feed.some((f) => f.id === feedId)) return;
-    const restoredFeed = curr.feed.map((f) => {
-      if (f.id !== feedId) return f;
-      const restoredActions = actionId
-        ? f.actions.map((a) =>
-            a.id === actionId ? { ...a, executedAt: prevActionExecutedAt } : a,
-          )
-        : f.actions;
-      return {
-        ...f,
-        unread: prevUnread,
-        inProgress: prevInProgress,
-        createdAt: prevCreatedAt,
-        actions: restoredActions,
-      };
-    });
-    currentSnapshot = recomputeDerivedSnapshot({ ...curr, feed: restoredFeed });
-    emitBotStore();
-  };
-}
-
-export function optimisticSnoozeFeed(feedId: string, delayMinutes: number): () => void {
-  const prev = currentSnapshot;
-  const target = prev.feed.find((f) => f.id === feedId);
-  if (!target) return () => {};
-
-  const prevUnread = target.unread;
-  const prevSnoozedUntil = target.snoozedUntil;
-  const nextSnoozedUntil = new Date(Date.now() + Math.round(delayMinutes * 60_000)).toISOString();
-
-  const nextFeed = prev.feed.map((f) =>
-    f.id === feedId ? { ...f, unread: false, snoozedUntil: nextSnoozedUntil } : f,
-  );
-  currentSnapshot = recomputeDerivedSnapshot({ ...prev, feed: nextFeed });
-  emitBotStore();
-
-  let rolledBack = false;
-  return () => {
-    if (rolledBack) return;
-    rolledBack = true;
-    const curr = currentSnapshot;
-    if (!curr.feed.some((f) => f.id === feedId)) return;
-    const restoredFeed = curr.feed.map((f) =>
-      f.id === feedId
-        ? { ...f, unread: prevUnread, snoozedUntil: prevSnoozedUntil }
-        : f,
-    );
-    currentSnapshot = recomputeDerivedSnapshot({ ...curr, feed: restoredFeed });
-    emitBotStore();
-  };
-}
-
-export function optimisticMarkFeedRead(opts: {
-  id?: string;
-  dismissId?: string;
-  clearRead?: boolean;
-  clearSilent?: boolean;
-}): void {
-  const prev = currentSnapshot;
-  let nextFeed = prev.feed;
-  if (opts.dismissId) {
-    nextFeed = prev.feed.filter((f) => f.id !== opts.dismissId);
-  } else if (opts.clearRead) {
-    nextFeed = prev.feed.filter(
-      (f) => f.unread || f.inProgress || f.level === "approval_required",
-    );
-  } else {
-    if (opts.clearSilent) {
-      nextFeed = nextFeed.filter((f) => f.level !== "silent");
-    }
-    nextFeed = nextFeed.map((f) =>
-      (!opts.id || f.id === opts.id) && f.unread ? { ...f, unread: false } : f,
-    );
-  }
-  currentSnapshot = recomputeDerivedSnapshot({ ...prev, feed: nextFeed });
-  emitBotStore();
-}
-
-export function optimisticCurateFeed(
-  feedId: string,
-  feedback: FeedFeedback,
-  muteTriggerId?: string,
-): void {
-  const prev = currentSnapshot;
-  const nextFeed = prev.feed.map((f) =>
-    f.id === feedId
-      ? { ...f, feedback, unread: feedback === "down" ? false : f.unread }
-      : f,
-  );
-  const nextTriggers = muteTriggerId
-    ? prev.triggers.map((t) => (t.id === muteTriggerId ? { ...t, enabled: false } : t))
-    : prev.triggers;
-  currentSnapshot = recomputeDerivedSnapshot({
-    ...prev,
-    feed: nextFeed,
-    triggers: nextTriggers,
-  });
-  emitBotStore();
-}
-
 export function optimisticToggleTrigger(id: string, enabled: boolean): void {
   const prev = currentSnapshot;
   const nextTriggers = prev.triggers.map((t) =>
@@ -1081,12 +813,23 @@ export function optimisticSetGlobalPaused(paused: boolean): void {
   emitBotStore();
 }
 
-export function optimisticDismissSuggestion(suggestionId: string): void {
-  const prev = currentSnapshot;
-  currentSnapshot = {
-    ...prev,
-    routineSuggestions: prev.routineSuggestions.filter((s) => s.id !== suggestionId),
-  };
+export function applyUpdatedEventSensor(updated: EventSensorState): void {
+  const prevSensors = currentSnapshot.sensors ?? [];
+  const exists = prevSensors.some((s) => s.id === updated.id);
+  const nextRaw = exists
+    ? prevSensors.map((s) => (s.id === updated.id ? updated : s))
+    : [...prevSensors, updated];
+  const nextSensors = reconcileById(prevSensors, nextRaw);
+  if (nextSensors === prevSensors) return;
+  currentSnapshot = { ...currentSnapshot, sensors: nextSensors };
+  emitBotStore();
+}
+
+export function applyEventSensorsSnapshot(sensors: EventSensorState[]): void {
+  const prevSensors = currentSnapshot.sensors ?? [];
+  const nextSensors = reconcileById(prevSensors, sensors);
+  if (nextSensors === prevSensors) return;
+  currentSnapshot = { ...currentSnapshot, sensors: nextSensors };
   emitBotStore();
 }
 
@@ -1155,48 +898,11 @@ export function consumeRequestedDrawerSection(): ManagementDrawerSection | null 
   return section;
 }
 
-export function setRequestedConsoleTab(tab: BotConsoleTab | null): void {
-  if (tab === "approvals") {
-    requestedTab = "inbox";
-    requestedInboxFilter = "attention";
-    requestedDrawerSection = "approvals";
-    return;
-  }
-  if (tab === "missions") {
-    requestedDrawerSection = "rules";
-  } else if (tab === "workers") {
-    requestedDrawerSection = "workers";
-  } else if (tab === "inbox") {
-    requestedDrawerSection = null;
-  }
-  requestedTab = tab;
-}
-
-export function consumeRequestedConsoleTab(): BotConsoleTab | null {
-  const tab = requestedTab;
-  requestedTab = null;
-  return tab;
-}
-
-export function setRequestedInboxFilter(filter: BotInboxFilterMode | null): void {
-  requestedInboxFilter = filter;
-}
-
-export function consumeRequestedInboxFilter(): BotInboxFilterMode | null {
-  const filter = requestedInboxFilter;
-  requestedInboxFilter = null;
-  return filter;
-}
-
-export function subscribeBotStore(listener: () => void): () => void {
+function subscribeBotStore(listener: () => void): () => void {
   listeners.add(listener);
   return () => {
     listeners.delete(listener);
   };
-}
-
-export function useBotSnapshot(): BotSnapshot {
-  return useSyncExternalStore(subscribeBotStore, getLiveBotSnapshot, getLiveBotSnapshot);
 }
 
 export function useBotSelector<T>(selector: (snap: BotSnapshot) => T): T {
@@ -1475,8 +1181,6 @@ export function clearBotStore(): void {
   currentSnapshot = EMPTY_SNAPSHOT;
   snapshotStatus = "loading";
   historyBeforeId = undefined;
-  requestedTab = null;
-  requestedInboxFilter = null;
   requestedDrawerSection = null;
   selectedConsoleProvider = null;
   deepThinkEnabled = false;
@@ -1484,9 +1188,7 @@ export function clearBotStore(): void {
   wishDraftText = "";
   wishDraftImages = [];
   memoryFactsCache = EMPTY_MEMORY_FACTS_CACHE;
-  optimisticWishSeq = 0;
   optimisticChatSeq = 0;
-  pendingOptimisticWishes.clear();
   pendingOptimisticChatMessages.clear();
   localMessageImagePreviews.clear();
   listeners.clear();

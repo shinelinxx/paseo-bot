@@ -17,8 +17,9 @@ import type {
   TriggerSpec,
 } from "../shared/contracts";
 import {
-  buildConclusionSummary,
+  PROACTIVE_FULL_MAX_CHARS,
   ensureAgentJumpLink,
+  formatProactiveBubbleText,
   isPlaceholderWorkerReply,
   projectLegacyFeedToMessages,
 } from "./router.ts";
@@ -37,7 +38,6 @@ export interface PersistedBotState {
   userNameOverride: string | null;
   runtimePaused: boolean | null;
   wakeTimestamps: number[];
-  dismissedSuggestionIds: string[];
   triggers: TriggerSpec[];
   sensors: EventSensorState[];
   feed: FeedItem[];
@@ -64,7 +64,6 @@ const DEFAULT_PERSISTED_STATE: PersistedBotState = {
   userNameOverride: null,
   runtimePaused: null,
   wakeTimestamps: [],
-  dismissedSuggestionIds: [],
   triggers: [],
   sensors: createDefaultEventSensors(),
   feed: [],
@@ -341,8 +340,8 @@ export class BotStateStore {
               const nextLinks = m.agentId
                 ? ensureAgentJumpLink(m.links, m.agentId)
                 : m.links;
-              if (m.text.length > 240 && !m.details) {
-                const condensed = buildConclusionSummary(m.text, undefined, 220);
+              if (m.text.length > PROACTIVE_FULL_MAX_CHARS && !m.details) {
+                const condensed = formatProactiveBubbleText(m.text, PROACTIVE_FULL_MAX_CHARS);
                 return {
                   ...m,
                   text: condensed.text,
@@ -390,21 +389,11 @@ export class BotStateStore {
         return true;
       });
 
-      const cleanedFeed = loadedFeed.filter((f) => {
-        const aid = typeof f.agentId === "string" ? f.agentId.trim() : "";
-        if (
-          (aid && SYNTHETIC_DIRTY_AGENT_ID_RE.test(aid)) ||
-          (f.approvalId && removedSyntheticApprovalIds.has(f.approvalId))
-        ) {
-          return false;
-        }
-        return true;
-      });
-
+      // T-076: Stop persisting legacy unconsumed `feed` array (keep one-time read migration to `messages` above).
       const prunedDirtyState =
         cleanedApprovals.length !== rawApprovals.length ||
         cleanedMessages.length !== migratedMessages.length ||
-        cleanedFeed.length !== loadedFeed.length;
+        loadedFeed.length > 0;
 
       this.state = {
         chiefAgentId: typeof parsed.chiefAgentId === "string" ? parsed.chiefAgentId : null,
@@ -426,12 +415,9 @@ export class BotStateStore {
         wakeTimestamps: Array.isArray(parsed.wakeTimestamps)
           ? parsed.wakeTimestamps.filter((n): n is number => typeof n === "number")
           : [],
-        dismissedSuggestionIds: Array.isArray(parsed.dismissedSuggestionIds)
-          ? parsed.dismissedSuggestionIds.filter((s): s is string => typeof s === "string")
-          : [],
         triggers: Array.isArray(parsed.triggers) ? parsed.triggers.map(normalizeTrigger) : [],
         sensors: reconcileEventSensorsWithDefaults(parsed.sensors),
-        feed: cleanedFeed,
+        feed: [],
         messages: cleanedMessages,
         routingTelemetry: normalizeRoutingTelemetry(parsed.routingTelemetry),
         approvals: cleanedApprovals,
@@ -455,8 +441,8 @@ export class BotStateStore {
 
   private applyMutation(mutator: (draft: PersistedBotState) => void): void {
     mutator(this.state);
-    if (this.state.feed.length > 200) {
-      this.state.feed.length = 200;
+    if (this.state.feed.length > 0) {
+      this.state.feed = [];
     }
     if (this.state.messages.length > 200) {
       this.state.messages = this.state.messages.slice(-200);
@@ -469,9 +455,6 @@ export class BotStateStore {
     }
     if (this.state.workers.length > 100) {
       this.state.workers.length = 100;
-    }
-    if (this.state.dismissedSuggestionIds.length > 100) {
-      this.state.dismissedSuggestionIds = this.state.dismissedSuggestionIds.slice(-100);
     }
     this.state.sensors = reconcileEventSensorsWithDefaults(
       this.state.sensors.map((s) => normalizeEventSensorState(s)),

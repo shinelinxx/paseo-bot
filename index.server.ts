@@ -1,21 +1,14 @@
 import type { PluginServerContext } from "@getpaseo/plugin/server";
 import {
-  curateFeedRpc,
   deleteMemoryFactRpc,
   deleteTriggerRpc,
-  dismissSuggestionRpc,
-  draftMissionRpc,
-  ensureChiefBotRpc,
-  executeFeedActionRpc,
   getBotSnapshotRpc,
   inboundChannelMessageRpc,
-  installPresetRpc,
   listChatMessagesRpc,
   listMemoryFactsRpc,
   listModelsRpc,
   manageNativeScheduleRpc,
   manageWorkerRpc,
-  markFeedReadRpc,
   markMessagesReadRpc,
   probeEventSensorsRpc,
   resolveApprovalRpc,
@@ -23,7 +16,6 @@ import {
   saveMemoryRpc,
   sendChatMessageRpc,
   setGlobalPauseRpc,
-  submitWishRpc,
   testChannelBridgeRpc,
   tidySessionsRpc,
   toggleTriggerRpc,
@@ -107,18 +99,6 @@ export default function contribute(server: PluginServerContext) {
     return engine.listAvailableModels(Boolean(refresh));
   });
 
-  server.handle(ensureChiefBotRpc, async ({ reset, provider }, { paseo }) => {
-    engine.attachPaseo(paseo);
-    await ready;
-    return engine.ensureChiefBot({ reset, provider });
-  });
-
-  server.handle(submitWishRpc, async (input, { paseo }) => {
-    engine.attachPaseo(paseo);
-    await ready;
-    return engine.submitWish(input);
-  });
-
   server.handle(sendChatMessageRpc, async (input, { paseo }) => {
     attachAndPrewarm(paseo);
     await ready;
@@ -145,12 +125,6 @@ export default function contribute(server: PluginServerContext) {
     engine.attachPaseo(paseo);
     await ready;
     return engine.updateButlerProfile(input);
-  });
-
-  server.handle(draftMissionRpc, async ({ intent, cwd }, { paseo }) => {
-    engine.attachPaseo(paseo);
-    await ready;
-    return { draft: await engine.draftMission(intent, cwd) };
   });
 
   server.handle(upsertTriggerRpc, async (input, { paseo }) => {
@@ -188,34 +162,10 @@ export default function contribute(server: PluginServerContext) {
     });
   });
 
-  server.handle(installPresetRpc, async ({ presetId }, { paseo }) => {
-    engine.attachPaseo(paseo);
-    await ready;
-    return engine.installPreset(presetId);
-  });
-
   server.handle(resolveApprovalRpc, async (input, { paseo }) => {
     engine.attachPaseo(paseo);
     await ready;
     return engine.resolveApproval(input);
-  });
-
-  server.handle(curateFeedRpc, async (input, { paseo }) => {
-    engine.attachPaseo(paseo);
-    await ready;
-    return engine.curateFeed(input);
-  });
-
-  server.handle(executeFeedActionRpc, async (input, { paseo }) => {
-    engine.attachPaseo(paseo);
-    await ready;
-    return engine.executeFeedAction(input);
-  });
-
-  server.handle(dismissSuggestionRpc, async ({ suggestionId }, { paseo }) => {
-    engine.attachPaseo(paseo);
-    await ready;
-    return engine.dismissSuggestion(suggestionId);
   });
 
   server.handle(manageWorkerRpc, async (input, { paseo }) => {
@@ -235,48 +185,6 @@ export default function contribute(server: PluginServerContext) {
     await ready;
     return engine.manageNativeSchedule(input);
   });
-
-  server.handle(
-    markFeedReadRpc,
-    async ({ id, clearSilent, dismissId, clearRead }, { paseo }) => {
-      engine.attachPaseo(paseo);
-      await ready;
-      let removedCount = 0;
-      await engine.store.mutate((draft) => {
-        if (dismissId) {
-          const before = draft.feed.length;
-          draft.feed = draft.feed.filter((f) => f.id !== dismissId);
-          removedCount += before - draft.feed.length;
-          return;
-        }
-        if (clearSilent) {
-          const before = draft.feed.length;
-          draft.feed = draft.feed.filter((f) => f.level !== "silent");
-          removedCount += before - draft.feed.length;
-        }
-        if (clearRead) {
-          const before = draft.feed.length;
-          draft.feed = draft.feed.filter(
-            (f) => f.unread || f.inProgress || f.level === "approval_required",
-          );
-          removedCount += before - draft.feed.length;
-          return;
-        }
-        for (const f of draft.feed) {
-          if (!id || f.id === id) {
-            f.unread = false;
-          }
-        }
-        if (!id) {
-          for (const m of draft.messages) {
-            m.unread = false;
-          }
-        }
-      });
-      await engine.broadcastSnapshot();
-      return { ok: true, removedCount };
-    },
-  );
 
   server.handle(saveMemoryRpc, async ({ content }, { paseo }) => {
     engine.attachPaseo(paseo);

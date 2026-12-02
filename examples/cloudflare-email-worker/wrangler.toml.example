@@ -1,0 +1,15 @@
+# Copy to `wrangler.toml` in your private deployment directory (NEVER commit real domains or secrets).
+name = "paseo-email-sensor-worker"
+main = "worker.mjs"
+compatibility_date = "2026-01-01"
+
+[vars]
+# Target Paseo Bot sensor ID ("sensor_gmail" or "sensor_qq_email")
+PASEO_SENSOR_ID = "sensor_gmail"
+# Public HTTPS URL exposed via Cloudflare Tunnel / reverse proxy pointing ONLY to POST /api/sensors/email
+PASEO_EMAIL_WEBHOOK_URL = "https://bot-hooks.example.com/api/sensors/email"
+# Comma-separated list of authorized forwarding addresses (fail-closed)
+ALLOWED_FORWARDERS = "you@gmail.com"
+
+# Store your webhook bearer token as a Wrangler secret instead of plaintext:
+#   npx wrangler secret put PASEO_WEBHOOK_SECRET

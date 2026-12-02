@@ -55,9 +55,6 @@ export const FeedActionSchema = z.object({
 });
 export type FeedAction = z.output<typeof FeedActionSchema>;
 
-export const FeedFeedbackSchema = z.enum(["up", "down"]);
-export type FeedFeedback = z.output<typeof FeedFeedbackSchema>;
-
 export const TriggerSpecSchema = z.object({
   id: z.string(),
   name: z.string(),
@@ -116,8 +113,6 @@ export const FeedItemSchema = z.object({
   details: z.string().optional(),
   actions: z.array(FeedActionSchema).default([]),
   inProgress: z.boolean().default(false),
-  feedback: FeedFeedbackSchema.optional(),
-  feedbackNote: z.string().optional(),
   snoozedUntil: z.string().optional(),
   triggerId: z.string().optional(),
   triggerName: z.string().optional(),
@@ -322,10 +317,14 @@ export const EventSensorAvailabilitySchema = z.enum([
 ]);
 export type EventSensorAvailability = z.output<typeof EventSensorAvailabilitySchema>;
 
+export const EventSensorModeSchema = z.enum(["poll", "webhook"]);
+export type EventSensorMode = z.output<typeof EventSensorModeSchema>;
+
 export const EventSensorStateSchema = z.object({
   id: z.string(),
   kind: EventSensorKindSchema,
   name: z.string(),
+  mode: EventSensorModeSchema.default("poll"),
   enabled: z.boolean().default(false),
   pollIntervalSec: z.number().int().min(60).max(86_400).default(300),
   availability: EventSensorAvailabilitySchema.default("unconfigured"),
@@ -431,7 +430,6 @@ export const botAlertTimelineSchema = z.object({
   summary: z.string(),
   details: z.string().optional(),
   actions: z.array(FeedActionSchema).default([]),
-  feedback: FeedFeedbackSchema.optional(),
   triggerId: z.string().optional(),
   triggerName: z.string().optional(),
   workerAgentId: z.string().optional(),
@@ -514,20 +512,6 @@ export const listModelsRpc = defineRpc({
   }),
 });
 
-export const ensureChiefBotRpc = defineRpc({
-  name: "bot.ensure_chief",
-  input: z.object({
-    reset: z.boolean().optional(),
-    provider: z.string().optional(),
-  }),
-  output: z.object({
-    agentId: z.string(),
-    workspaceId: z.string().nullable(),
-    created: z.boolean(),
-    modelUsed: z.string().optional(),
-  }),
-});
-
 export const MAX_ATTACHED_IMAGES = 6;
 export const MAX_SINGLE_IMAGE_BASE64_CHARS = 12 * 1024 * 1024;
 
@@ -537,31 +521,6 @@ export const WishImageAttachmentSchema = z.object({
   name: z.string().max(120).optional(),
 });
 export type WishImageAttachment = z.output<typeof WishImageAttachmentSchema>;
-
-export const submitWishRpc = defineRpc({
-  name: "bot.submit_wish",
-  input: z
-    .object({
-      wish: z.string().default(""),
-      images: z.array(WishImageAttachmentSchema).max(MAX_ATTACHED_IMAGES).optional(),
-      cwd: z.string().optional(),
-      provider: z.string().optional(),
-      asyncLaunch: z.boolean().optional(),
-    })
-    .refine(
-      (val) => val.wish.trim().length > 0 || (val.images !== undefined && val.images.length > 0),
-      { message: "Wish text or at least one image is required" },
-    ),
-  output: z.object({
-    agentId: z.string(),
-    workspaceId: z.string().nullable(),
-    feedId: z.string().optional(),
-    pendingLaunch: z.boolean().optional(),
-    reusedSession: z.boolean().optional(),
-    sessionTitle: z.string().optional(),
-    modelUsed: z.string().optional(),
-  }),
-});
 
 export const TriggerUpsertInputSchema = z.object({
   id: z.string().optional(),
@@ -588,23 +547,6 @@ export const TriggerUpsertInputSchema = z.object({
   maxRuns: z.number().int().positive().optional(),
 });
 export type TriggerUpsertInput = z.output<typeof TriggerUpsertInputSchema>;
-
-export const MissionDraftSchema = TriggerUpsertInputSchema.extend({
-  humanSummary: z.string(),
-  rationale: z.string(),
-});
-export type MissionDraft = z.output<typeof MissionDraftSchema>;
-
-export const draftMissionRpc = defineRpc({
-  name: "bot.trigger.draft_from_intent",
-  input: z.object({
-    intent: z.string().min(1),
-    cwd: z.string().optional(),
-  }),
-  output: z.object({
-    draft: MissionDraftSchema,
-  }),
-});
 
 export const upsertTriggerRpc = defineRpc({
   name: "bot.trigger.upsert",
@@ -636,27 +578,6 @@ export const runTriggerNowRpc = defineRpc({
   output: z.object({ ok: z.boolean(), message: z.string() }),
 });
 
-export const PresetIdSchema = z.enum([
-  "kb_inbox",
-  "universal_webhook",
-  "morning_briefing",
-  "session_tidy",
-]);
-export type PresetId = z.output<typeof PresetIdSchema>;
-
-export const PresetInstallResultSchema = z.object({
-  id: z.string(),
-  name: z.string(),
-  isNativeSchedule: z.boolean().optional(),
-});
-export type PresetInstallResult = z.output<typeof PresetInstallResultSchema>;
-
-export const installPresetRpc = defineRpc({
-  name: "bot.trigger.install_preset",
-  input: z.object({ presetId: PresetIdSchema }),
-  output: PresetInstallResultSchema,
-});
-
 export const resolveApprovalRpc = defineRpc({
   name: "bot.approval.resolve",
   input: z.object({
@@ -671,60 +592,6 @@ export const resolveApprovalRpc = defineRpc({
     executionAgentId: z.string().optional(),
     promotedTriggerName: z.string().optional(),
   }),
-});
-
-export const markFeedReadRpc = defineRpc({
-  name: "bot.feed.mark_read",
-  input: z.object({
-    id: z.string().optional(),
-    clearSilent: z.boolean().optional(),
-    dismissId: z.string().optional(),
-    clearRead: z.boolean().optional(),
-  }),
-  output: z.object({
-    ok: z.boolean(),
-    removedCount: z.number().int().nonnegative().optional(),
-  }),
-});
-
-export const curateFeedRpc = defineRpc({
-  name: "bot.feed.curate",
-  input: z.object({
-    feedId: z.string(),
-    feedback: FeedFeedbackSchema,
-    ruleNote: z.string().optional(),
-    muteTrigger: z.boolean().optional(),
-  }),
-  output: z.object({
-    ok: z.boolean(),
-    updatedTriggerName: z.string().optional(),
-  }),
-});
-
-export const executeFeedActionRpc = defineRpc({
-  name: "bot.feed.action",
-  input: z.object({
-    feedId: z.string(),
-    actionId: z.string().optional(),
-    customKind: FeedActionKindSchema.optional(),
-    customPrompt: z.string().optional(),
-    images: z.array(WishImageAttachmentSchema).max(MAX_ATTACHED_IMAGES).optional(),
-    delayMinutes: z.number().min(1).max(60 * 24 * 14).optional(),
-    fallbackProvider: z.string().optional(),
-  }),
-  output: z.object({
-    ok: z.boolean(),
-    message: z.string(),
-    agentId: z.string().optional(),
-  }),
-});
-
-export const dismissSuggestionRpc = defineRpc({
-  name: "bot.suggestion.dismiss",
-  input: z.object({
-    suggestionId: z.string().min(1),
-  }),
-  output: z.object({ ok: z.boolean() }),
 });
 
 export const manageWorkerRpc = defineRpc({
@@ -882,6 +749,7 @@ export const updateButlerProfileRpc = defineRpc({
 
 export const UpdateEventSensorInputSchema = z.object({
   id: z.string().min(1),
+  mode: EventSensorModeSchema.optional(),
   enabled: z.boolean().optional(),
   pollIntervalSec: z.number().int().min(60).max(86_400).optional(),
   muteRules: z.array(z.string()).optional(),

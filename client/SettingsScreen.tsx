@@ -7,19 +7,16 @@ import {
 } from "@getpaseo/plugin/client";
 import {
   copyText,
-  Icon,
   Loading,
-  Modal,
   SettingsAction,
   SettingsCard,
   SettingsInput,
   SettingsRow,
   SettingsSection,
-  SettingsSelect,
   SettingsSwitch,
   useToast,
 } from "@getpaseo/plugin/client/ui";
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { Pressable, StyleSheet, Text, TextInput, View } from "react-native";
 import {
   listModelsRpc,
@@ -28,14 +25,13 @@ import {
   type CatalogProvider,
 } from "../shared/contracts";
 import { paseoBotSettings, type BotSettings } from "../shared/settings";
-import type { TranslateFn } from "./ConsoleModals";
+import {
+  ModelPickerModal,
+  resolveModelLabel,
+  type TranslateFn,
+} from "./ConsoleModals";
 import { messages } from "./i18n";
 import { optimisticUpdateButlerProfile } from "./store";
-
-const WISH_MODE_OPTIONS = [
-  { label: "每次重任务单开会话（推荐）", value: "per_wish" as const },
-  { label: "所有任务共用同一个主对话", value: "shared_chief" as const },
-];
 
 const styles = StyleSheet.create({
   errorWrap: { padding: 16, gap: 12 },
@@ -44,105 +40,13 @@ const styles = StyleSheet.create({
   bridgeTokenInput: { width: "100%", borderWidth: 1, borderRadius: 8, padding: 8 },
   bridgeTokenActions: { flexDirection: "row", flexWrap: "wrap", gap: 4 },
   bridgeTokenAction: { paddingVertical: 8, paddingHorizontal: 6 },
-  pickerContent: {
-    paddingHorizontal: 0,
-    paddingVertical: 0,
-  },
-  pickerSearchBar: {
-    flexDirection: "row",
-    alignItems: "center",
-    gap: 8,
-    paddingHorizontal: 14,
-    paddingVertical: 10,
-    borderBottomWidth: 1,
-  },
-  pickerSearchInput: {
-    flex: 1,
-    fontSize: 15,
-    paddingVertical: 4,
-  },
-  pickerIconBtn: {
-    padding: 6,
-  },
-  pickerRow: {
-    flexDirection: "row",
-    alignItems: "center",
-    justifyContent: "space-between",
-    gap: 10,
-    paddingHorizontal: 16,
-    paddingVertical: 13,
-  },
-  pickerRowLeft: {
-    flex: 1,
-    minWidth: 0,
-    gap: 2,
-  },
-  pickerPrimary: {
-    fontSize: 15,
-    fontWeight: "500",
-  },
-  pickerSecondary: {
-    fontSize: 12,
-  },
-  pickerEmpty: {
-    padding: 24,
-    alignItems: "center",
-  },
 });
 
 type ModelSettingKey =
   | "fastProvider"
   | "fastFallbackProvider"
   | "execProvider"
-  | "deepProvider"
-  | "chiefProvider"
-  | "scoutProvider"
-  | "defaultWorkerProvider";
-
-function formatModelDisplayLabel(
-  providers: readonly CatalogProvider[],
-  value: string,
-): string {
-  const clean = value.trim();
-  if (!clean) return "选择模型";
-  for (const prov of providers) {
-    for (const m of prov.models) {
-      if (`${prov.id}/${m.id}` === clean) {
-        return m.label || m.id;
-      }
-    }
-  }
-  const slashIdx = clean.indexOf("/");
-  return slashIdx >= 0 ? clean.slice(slashIdx + 1) : clean;
-}
-
-function buildModelSelectOptions(
-  providers: readonly CatalogProvider[],
-  currentVal: string,
-): Array<{ label: string; sublabel: string; value: string }> {
-  const options: Array<{ label: string; sublabel: string; value: string }> = [];
-  const seen = new Set<string>();
-  for (const prov of providers) {
-    for (const m of prov.models) {
-      const pair = `${prov.id}/${m.id}`;
-      if (seen.has(pair)) continue;
-      seen.add(pair);
-      options.push({
-        label: `${prov.label} · ${m.label}`,
-        sublabel: pair,
-        value: pair,
-      });
-    }
-  }
-  if (currentVal && !seen.has(currentVal)) {
-    options.unshift({
-      label: currentVal,
-      sublabel: currentVal,
-      value: currentVal,
-    });
-  }
-  return options;
-}
+  | "deepProvider";
 
 type BridgeField =
   | "channelBridgeEnabled"
@@ -416,6 +320,7 @@ function ChannelBridgeSettings({ settings, theme }: {
 }
 
 export function BotSettingsScreen({ theme }: PluginSurfaceProps) {
+  const { t } = useTranslation(messages);
   const settings = useSettings(paseoBotSettings);
   const listModels = useRpc(listModelsRpc);
   const updateButlerProfile = useRpc(updateButlerProfileRpc);
@@ -427,7 +332,6 @@ export function BotSettingsScreen({ theme }: PluginSurfaceProps) {
     field: ModelSettingKey;
     title: string;
   } | null>(null);
-  const [pickerQuery, setPickerQuery] = useState("");
   const lastRevisionRef = useRef<string | null>(null);
 
   const readyValues = settings.status === "ready" ? settings.values : null;
@@ -500,21 +404,8 @@ export function BotSettingsScreen({ theme }: PluginSurfaceProps) {
   const current = draft ?? (settings.status === "ready" ? settings.values : null);
 
   const openModelPicker = useCallback((field: ModelSettingKey, title: string) => {
-    setPickerQuery("");
     setActivePicker({ field, title });
   }, []);
-
-  const activePickerValue = activePicker && current ? current[activePicker.field] : "";
-  const activePickerOptions = useMemo(() => {
-    if (!activePicker || !current) return [];
-    const all = buildModelSelectOptions(catalogProviders, activePickerValue);
-    const q = pickerQuery.trim().toLowerCase();
-    if (!q) return all;
-    return all.filter(
-      (opt) =>
-        opt.label.toLowerCase().includes(q) || opt.sublabel.toLowerCase().includes(q),
-    );
-  }, [activePicker, activePickerValue, catalogProviders, current, pickerQuery]);
 
   if (settings.status === "loading") {
     return <Loading />;
@@ -539,8 +430,6 @@ export function BotSettingsScreen({ theme }: PluginSurfaceProps) {
       </View>
     );
   }
-
-  const hasCatalog = catalogProviders.length > 0;
 
   return (
     <View style={styles.container}>
@@ -581,98 +470,37 @@ export function BotSettingsScreen({ theme }: PluginSurfaceProps) {
 
       <SettingsSection title="L1–L3 分层模型分流">
         <SettingsCard>
-          {hasCatalog ? (
-            <>
-              <SettingsAction
-                label="L1 极速秒回模型"
-                hint="用于日常寒暄、轻量问答、一句话改记忆与停提醒，追求毫秒级响应。"
-                actionLabel={formatModelDisplayLabel(catalogProviders, current.fastProvider)}
-                onPress={() => openModelPicker("fastProvider", "选择 L1 极速秒回模型")}
-              />
-              <SettingsAction
-                label="L1 极速备选模型"
-                hint="当 L1 主选模型限流或不可用时自动无缝切换。"
-                actionLabel={formatModelDisplayLabel(
-                  catalogProviders,
-                  current.fastFallbackProvider,
-                )}
-                onPress={() =>
-                  openModelPicker("fastFallbackProvider", "选择 L1 极速备选模型")
-                }
-              />
-              <SettingsAction
-                label="L2 主力查证模型"
-                hint="用于调用工具/MCP 核查（邮箱、Cloudflare、工作区状态）与跨目录派活。"
-                actionLabel={formatModelDisplayLabel(catalogProviders, current.execProvider)}
-                onPress={() => openModelPicker("execProvider", "选择 L2 主力查证模型")}
-              />
-              <SettingsAction
-                label="L3 深度思考模型"
-                hint="仅在开启「深度思考 · L3」或复杂规划、架构决策与长文深析时按需调用。"
-                actionLabel={formatModelDisplayLabel(catalogProviders, current.deepProvider)}
-                onPress={() => openModelPicker("deepProvider", "选择 L3 深度思考模型")}
-              />
-            </>
-          ) : (
-            <>
-              <SettingsInput
-                label="L1 极速秒回模型"
-                hint="默认 antigravity/gemini-3.8-flash"
-                initialValue={current.fastProvider}
-                onChangeText={(txt) =>
-                  setDraft((prev) => ({
-                    ...(prev ?? settings.values),
-                    fastProvider: txt.trim(),
-                  }))
-                }
-              />
-              <SettingsInput
-                label="L1 极速备选模型"
-                hint="默认 antigravity/gemini-4-hydrogen"
-                initialValue={current.fastFallbackProvider}
-                onChangeText={(txt) =>
-                  setDraft((prev) => ({
-                    ...(prev ?? settings.values),
-                    fastFallbackProvider: txt.trim(),
-                  }))
-                }
-              />
-              <SettingsInput
-                label="L2 主力查证模型"
-                hint="默认 antigravity/gemini-4-carbon"
-                initialValue={current.execProvider}
-                onChangeText={(txt) =>
-                  setDraft((prev) => ({
-                    ...(prev ?? settings.values),
-                    execProvider: txt.trim(),
-                  }))
-                }
-              />
-              <SettingsInput
-                label="L3 深度思考模型"
-                hint="默认 antigravity/gemini-4-neon"
-                initialValue={current.deepProvider}
-                onChangeText={(txt) =>
-                  setDraft((prev) => ({
-                    ...(prev ?? settings.values),
-                    deepProvider: txt.trim(),
-                  }))
-                }
-              />
-            </>
-          )}
+          <SettingsAction
+            label="L1 极速秒回模型"
+            hint="用于日常寒暄、轻量问答、一句话改记忆与停提醒，追求毫秒级响应。"
+            actionLabel={resolveModelLabel(current.fastProvider, catalogProviders)}
+            onPress={() => openModelPicker("fastProvider", "选择 L1 极速秒回模型")}
+          />
+          <SettingsAction
+            label="L1 极速备选模型"
+            hint="当 L1 主选模型限流或不可用时自动无缝切换。"
+            actionLabel={resolveModelLabel(current.fastFallbackProvider, catalogProviders)}
+            onPress={() =>
+              openModelPicker("fastFallbackProvider", "选择 L1 极速备选模型")
+            }
+          />
+          <SettingsAction
+            label="L2 主力查证模型"
+            hint="用于调用工具/MCP 核查（邮箱、Cloudflare、工作区状态）与跨目录派活。"
+            actionLabel={resolveModelLabel(current.execProvider, catalogProviders)}
+            onPress={() => openModelPicker("execProvider", "选择 L2 主力查证模型")}
+          />
+          <SettingsAction
+            label="L3 深度思考模型"
+            hint="仅在开启「深度思考 · L3」或复杂规划、架构决策与长文深析时按需调用。"
+            actionLabel={resolveModelLabel(current.deepProvider, catalogProviders)}
+            onPress={() => openModelPicker("deepProvider", "选择 L3 深度思考模型")}
+          />
         </SettingsCard>
       </SettingsSection>
 
       <SettingsSection title="自动运行与通知">
         <SettingsCard>
-          <SettingsSelect
-            label="新任务会话方式"
-            hint="独立会话（推荐）：每次派发重任务单独开一个会话，共享记忆与自动规则，互不阻塞。"
-            value={current.wishSessionMode}
-            options={WISH_MODE_OPTIONS}
-            onValueChange={(v) => void patchImmediate({ wishSessionMode: v })}
-          />
           <SettingsSwitch
             label="暂停全部后台自动规则"
             hint="开启后暂停文件监听、Webhook 与定时检查，不影响手动对话。"
@@ -711,12 +539,6 @@ export function BotSettingsScreen({ theme }: PluginSurfaceProps) {
       <SettingsSection title="会话与工作区整理">
         <SettingsCard>
           <SettingsSwitch
-            label="隐藏下方已置顶的空项目文件夹"
-            hint="当某个项目文件夹下所有活跃工作区都已置顶到顶部「Pinned」区时，自动隐藏下方「Workspaces」里的空文件夹；新建未置顶工作区或取消置顶后自动恢复显示。"
-            value={current.hidePinnedEmptyProjects}
-            onValueChange={(v) => void patchImmediate({ hidePinnedEmptyProjects: v })}
-          />
-          <SettingsSwitch
             label="首轮对话完成后自动规范重命名"
             hint="自动将口语化长标题改写为「[分类] 简洁结论」，同步更新单会话本地工作区标题。"
             value={current.autoRenameOnFirstTurn}
@@ -750,76 +572,6 @@ export function BotSettingsScreen({ theme }: PluginSurfaceProps) {
               }
             }}
           />
-        </SettingsCard>
-      </SettingsSection>
-
-      <SettingsSection title="后台巡检与子任务默认模型">
-        <SettingsCard>
-          {hasCatalog ? (
-            <>
-              <SettingsAction
-                label="斜杠 /wish 主会话默认模型"
-                hint="用于 /wish 命令直派新会话；追问已有会话时会自动沿用原会话模型。"
-                actionLabel={formatModelDisplayLabel(catalogProviders, current.chiefProvider)}
-                onPress={() =>
-                  openModelPicker("chiefProvider", "选择斜杠 /wish 主会话默认模型")
-                }
-              />
-              <SettingsAction
-                label="后台规则巡检模型"
-                hint="用于运行定时检查与目录差量监听。"
-                actionLabel={formatModelDisplayLabel(catalogProviders, current.scoutProvider)}
-                onPress={() => openModelPicker("scoutProvider", "选择后台规则巡检模型")}
-              />
-              <SettingsAction
-                label="跨工作区子任务默认模型"
-                hint="用于后台子任务委托（delegate_task）。"
-                actionLabel={formatModelDisplayLabel(
-                  catalogProviders,
-                  current.defaultWorkerProvider,
-                )}
-                onPress={() =>
-                  openModelPicker("defaultWorkerProvider", "选择跨工作区子任务默认模型")
-                }
-              />
-            </>
-          ) : (
-            <>
-              <SettingsInput
-                label="斜杠 /wish 主会话默认模型"
-                hint="格式 provider/model，默认 antigravity/gemini-4-carbon"
-                initialValue={current.chiefProvider}
-                onChangeText={(txt) =>
-                  setDraft((prev) => ({
-                    ...(prev ?? settings.values),
-                    chiefProvider: txt.trim(),
-                  }))
-                }
-              />
-              <SettingsInput
-                label="后台规则巡检模型"
-                hint="用于运行定时检查与目录监听，默认 antigravity/gemini-4-carbon"
-                initialValue={current.scoutProvider}
-                onChangeText={(txt) =>
-                  setDraft((prev) => ({
-                    ...(prev ?? settings.values),
-                    scoutProvider: txt.trim(),
-                  }))
-                }
-              />
-              <SettingsInput
-                label="跨工作区子任务默认模型"
-                hint="用于跨工作区后台子任务，默认 antigravity/gemini-4-carbon"
-                initialValue={current.defaultWorkerProvider}
-                onChangeText={(txt) =>
-                  setDraft((prev) => ({
-                    ...(prev ?? settings.values),
-                    defaultWorkerProvider: txt.trim(),
-                  }))
-                }
-              />
-            </>
-          )}
         </SettingsCard>
       </SettingsSection>
 
@@ -883,106 +635,22 @@ export function BotSettingsScreen({ theme }: PluginSurfaceProps) {
       <ChannelBridgeSettings settings={settings} theme={theme} />
 
       {activePicker ? (
-        <Modal
+        <ModelPickerModal
           title={activePicker.title}
-          open
-          onOpenChange={(next) => {
-            if (!next) setActivePicker(null);
+          allowAuto={false}
+          selectedProvider={current[activePicker.field]}
+          defaultProvider={current[activePicker.field]}
+          providers={catalogProviders}
+          loading={catalogLoading}
+          theme={theme}
+          t={t}
+          onSelect={(value) => {
+            if (!value) return;
+            void patchImmediate({ [activePicker.field]: value });
           }}
-        >
-          <Modal.Content contentContainerStyle={styles.pickerContent}>
-            <View
-              style={[
-                styles.pickerSearchBar,
-                { borderBottomColor: theme.colors.border },
-              ]}
-            >
-              <Icon name="Search" size={16} color={theme.colors.foregroundMuted} />
-              <TextInput
-                value={pickerQuery}
-                onChangeText={setPickerQuery}
-                placeholder="搜索模型（如 neon / carbon / flash）"
-                placeholderTextColor={theme.colors.foregroundMuted}
-                style={[styles.pickerSearchInput, { color: theme.colors.foreground }]}
-              />
-              {pickerQuery.length > 0 ? (
-                <Pressable
-                  accessibilityRole="button"
-                  onPress={() => setPickerQuery("")}
-                  style={styles.pickerIconBtn}
-                >
-                  <Icon name="X" size={15} color={theme.colors.foregroundMuted} />
-                </Pressable>
-              ) : null}
-              <Pressable
-                accessibilityRole="button"
-                disabled={catalogLoading}
-                onPress={() => void refreshCatalog(true)}
-                style={[
-                  styles.pickerIconBtn,
-                  { opacity: catalogLoading ? 0.4 : 0.85 },
-                ]}
-              >
-                <Icon name="RefreshCw" size={15} color={theme.colors.foregroundMuted} />
-              </Pressable>
-            </View>
-
-            {activePickerOptions.length === 0 ? (
-              <View style={styles.pickerEmpty}>
-                <Text style={{ color: theme.colors.foregroundMuted, fontSize: 14 }}>
-                  未找到匹配的模型
-                </Text>
-              </View>
-            ) : (
-              activePickerOptions.map((opt) => {
-                const isSelected = opt.value === activePickerValue;
-                return (
-                  <Pressable
-                    key={opt.value}
-                    accessibilityRole="button"
-                    onPress={() => {
-                      const field = activePicker.field;
-                      setActivePicker(null);
-                      void patchImmediate({ [field]: opt.value });
-                    }}
-                    style={({ pressed }) => [
-                      styles.pickerRow,
-                      {
-                        backgroundColor: pressed
-                          ? theme.colors.surface1
-                          : "transparent",
-                      },
-                    ]}
-                  >
-                    <View style={styles.pickerRowLeft}>
-                      <Text
-                        numberOfLines={1}
-                        style={[
-                          styles.pickerPrimary,
-                          { color: theme.colors.foreground },
-                        ]}
-                      >
-                        {opt.label}
-                      </Text>
-                      <Text
-                        numberOfLines={1}
-                        style={[
-                          styles.pickerSecondary,
-                          { color: theme.colors.foregroundMuted },
-                        ]}
-                      >
-                        {opt.sublabel}
-                      </Text>
-                    </View>
-                    {isSelected ? (
-                      <Icon name="Check" size={17} color={theme.colors.foreground} />
-                    ) : null}
-                  </Pressable>
-                );
-              })
-            )}
-          </Modal.Content>
-        </Modal>
+          onRefresh={() => void refreshCatalog(true)}
+          onClose={() => setActivePicker(null)}
+        />
       ) : null}
     </View>
   );

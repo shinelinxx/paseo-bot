@@ -10,7 +10,6 @@ import {
   registerBotFullSync,
   setLiveBotSnapshot,
   setLiveBotSummary,
-  setRequestedConsoleTab,
   setRequestedDrawerSection,
   type ManagementDrawerSection,
 } from "./client/store";
@@ -27,8 +26,8 @@ import {
   SCREEN_ID,
   SETTINGS_SCREEN_ID,
   SIDEBAR_ITEM_ID,
+  sendChatMessageRpc,
   setGlobalPauseRpc,
-  submitWishRpc,
   tidySessionsRpc,
   watchBotStateSubscription,
   watchBotSummarySubscription,
@@ -155,24 +154,15 @@ export default function contribute(client: PluginClientContext) {
       context: "workspace",
       description: messages.message("slashWishDesc"),
       argumentHint: messages.message("slashWishHint"),
-      async onSubmit({ args, workspace, rpc, openScreen, composers }) {
-        const wish = args.trim();
-        if (!wish) {
-          openScreen({ screenId: SCREEN_ID });
-          return;
-        }
-        const res = await rpc(submitWishRpc, {
-          wish,
+      async onSubmit({ args, workspace, rpc, openScreen }) {
+        const text = args.trim();
+        setRequestedDrawerSection(null);
+        openScreen({ screenId: SCREEN_ID });
+        if (!text) return;
+        await rpc(sendChatMessageRpc, {
+          text,
           cwd: workspace.directory,
         });
-        const chiefComposers = res.agentId ? composers({ agentId: res.agentId }) : [];
-        if (chiefComposers[0]) {
-          await chiefComposers[0].focus().catch(() => {
-            openScreen({ screenId: SCREEN_ID });
-          });
-        } else {
-          openScreen({ screenId: SCREEN_ID });
-        }
       },
     }),
 
@@ -188,7 +178,7 @@ export default function contribute(client: PluginClientContext) {
           openScreen({ screenId: SCREEN_ID, params: { drawer: target } });
           return;
         }
-        setRequestedConsoleTab("inbox");
+        setRequestedDrawerSection(null);
         openScreen({ screenId: SCREEN_ID });
       },
     }),
@@ -241,18 +231,6 @@ export default function contribute(client: PluginClientContext) {
       onSelect({ openScreen }) {
         setRequestedDrawerSection("rules");
         openScreen({ screenId: SCREEN_ID, params: { drawer: "rules" } });
-      },
-    }),
-
-    client.addCommandCenterItem({
-      id: "paseo-bot-chat",
-      title: messages.message("cmdOpenChat"),
-      icon: "Sparkles",
-      keywords: ["bot", "chat", "butler", "对话", "助手", "管家"],
-      context: "global",
-      onSelect({ openScreen }) {
-        setRequestedDrawerSection(null);
-        openScreen({ screenId: SCREEN_ID });
       },
     }),
 

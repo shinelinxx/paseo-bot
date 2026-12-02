@@ -108,34 +108,6 @@ export function formatElapsedDuration(startIso: string | undefined, nowMs = Date
   return `${hrs}h ${remMins}m`;
 }
 
-export function minutesUntilTomorrowMorning(
-  targetHour = 9,
-  targetMinute = 0,
-  now = new Date(),
-): number {
-  const next = new Date(
-    now.getFullYear(),
-    now.getMonth(),
-    now.getDate() + 1,
-    targetHour,
-    targetMinute,
-    0,
-    0,
-  );
-  const diffMin = Math.round((next.getTime() - now.getTime()) / 60_000);
-  return Math.max(15, diffMin);
-}
-
-export function isSameLocalDay(iso: string, refDate: Date): boolean {
-  const d = new Date(iso);
-  if (Number.isNaN(d.getTime())) return false;
-  return (
-    d.getFullYear() === refDate.getFullYear() &&
-    d.getMonth() === refDate.getMonth() &&
-    d.getDate() === refDate.getDate()
-  );
-}
-
 export function isModifierSubmitKey(event: unknown): boolean {
   if (Platform.OS !== "web" || !event || typeof event !== "object") return false;
   const ev = event as {

@@ -140,10 +140,6 @@ test("L0 classifyMessageTier covers all 8 deterministic priority branches cleanl
   assert.equal(resumeCn.tier, "L0");
   assert.equal(resumeCn.localCommand, "resume");
 
-  const tidyCmd = classifyMessageTier({ text: "/tidy" });
-  assert.equal(tidyCmd.tier, "L0");
-  assert.equal(tidyCmd.localCommand, "tidy_preview");
-
   // 3. Explicit existing session continuation (direct_session_route)
   const directSession = classifyMessageTier({
     text: "继续在会话 787df7e 里把测试补完",
@@ -1188,6 +1184,8 @@ test("T-004A ADR-004 dev noise gate: skips placeholders/company intermediate/rep
             status: "running",
             goal: "coordinate release",
             notifyChiefOnFinish: false,
+            // T-081: user-requested release coordination skips [DISPATCH] intermediate turns and syncs final release
+            pendingCoordinatorReport: true,
             createdAt: "2026-11-28T02:00:00.000Z",
             updatedAt: "2026-11-28T02:00:00.000Z",
           },
@@ -1258,89 +1256,92 @@ test("T-004A ADR-004 dev noise gate: skips placeholders/company intermediate/rep
       },
     } as unknown as PaseoApi;
 
-    const engine = new ProactiveEngine({ store });
-    await engine.start(fakeServer, fakeSettings as never);
-    engine.attachPaseo(fakePaseo);
+    let engine: ProactiveEngine | undefined;
+    try {
+      engine = new ProactiveEngine({ store });
+      await engine.start(fakeServer, fakeSettings as never);
+      engine.attachPaseo(fakePaseo);
 
-    const turnBefore = hooks.get("agent.turn.before")!;
-    const turnAfter = hooks.get("agent.turn.after")!;
+      const turnBefore = hooks.get("agent.turn.before")!;
+      const turnAfter = hooks.get("agent.turn.after")!;
 
-    // Case A: Empty turn reply ("处理完成。" fallback previously) -> MUST NOT enter messages!
-    timelineReplyByAgent.agt_dev_1 = "";
-    await turnAfter(
-      {
-        agent: { id: "agt_dev_1", cwd: tmpDir, title: "重构单流输入框", background: false },
-        turnId: "t1",
-        outcome: { kind: "completed" },
-      },
-      { paseo: fakePaseo },
-    );
-    assert.equal(store.get().messages.length, 1); // unchanged!
+      // Case A: Empty turn reply ("处理完成。" fallback previously) -> MUST NOT enter messages!
+      timelineReplyByAgent.agt_dev_1 = "";
+      await turnAfter(
+        {
+          agent: { id: "agt_dev_1", cwd: tmpDir, title: "重构单流输入框", background: false },
+          turnId: "t1",
+          outcome: { kind: "completed" },
+        },
+        { paseo: fakePaseo },
+      );
+      assert.equal(store.get().messages.length, 1); // unchanged!
 
-    // Case B: Second interactive chat turn in agt_dev_1 (normal dev reply) -> MUST NOT spam messages!
-    await turnBefore(
-      {
-        agent: { id: "agt_dev_1", cwd: tmpDir, title: "重构单流输入框", background: false },
-        turnId: "t2",
-      },
-      { paseo: fakePaseo },
-    );
-    timelineReplyByAgent.agt_dev_1 = "已把胶囊输入框阴影调柔和了一些，请再预览下。";
-    await turnAfter(
-      {
-        agent: { id: "agt_dev_1", cwd: tmpDir, title: "重构单流输入框", background: false },
-        turnId: "t1",
-        outcome: { kind: "completed" },
-      },
-      { paseo: fakePaseo },
-    );
-    assert.equal(store.get().messages.length, 1); // still zero spam!
+      // Case B: Second interactive chat turn in agt_dev_1 (normal dev reply) -> MUST NOT spam messages!
+      await turnBefore(
+        {
+          agent: { id: "agt_dev_1", cwd: tmpDir, title: "重构单流输入框", background: false },
+          turnId: "t2",
+        },
+        { paseo: fakePaseo },
+      );
+      timelineReplyByAgent.agt_dev_1 = "已把胶囊输入框阴影调柔和了一些，请再预览下。";
+      await turnAfter(
+        {
+          agent: { id: "agt_dev_1", cwd: tmpDir, title: "重构单流输入框", background: false },
+          turnId: "t1",
+          outcome: { kind: "completed" },
+        },
+        { paseo: fakePaseo },
+      );
+      assert.equal(store.get().messages.length, 1); // still zero spam!
 
-    // Case C: Company session intermediate dispatch/gate -> MUST NOT enter messages!
-    timelineReplyByAgent.agt_company_lead =
-      "[DISPATCH] 原子工单派发 · T-004B 请气泡前端部调整内联链接跳转。";
-    await turnAfter(
-      {
-        agent: { id: "agt_company_lead", cwd: tmpDir, title: "管家总舵", background: false },
-        turnId: "t1",
-        outcome: { kind: "completed" },
-      },
-      { paseo: fakePaseo },
-    );
-    assert.equal(store.get().messages.length, 1);
+      // Case C: Company session intermediate dispatch/gate -> MUST NOT enter messages!
+      timelineReplyByAgent.agt_company_lead =
+        "[DISPATCH] 原子工单派发 · T-004B 请气泡前端部调整内联链接跳转。";
+      await turnAfter(
+        {
+          agent: { id: "agt_company_lead", cwd: tmpDir, title: "管家总舵", background: false },
+          turnId: "t1",
+          outcome: { kind: "completed" },
+        },
+        { paseo: fakePaseo },
+      );
+      assert.equal(store.get().messages.length, 1);
 
-    // Case D: Company session ships RELEASED v0.4.0 -> Synced as concise conclusion + details + paseo://agent/agt_company_lead!
-    await turnBefore(
-      {
-        agent: { id: "agt_company_lead", cwd: tmpDir, title: "管家总舵", background: false },
-        turnId: "t3",
-      },
-      { paseo: fakePaseo },
-    );
-    timelineReplyByAgent.agt_company_lead = releaseReport;
-    await turnAfter(
-      {
-        agent: { id: "agt_company_lead", cwd: tmpDir, title: "Paseo Bot v0.4.0 发版", background: false },
-        turnId: "t1",
-        outcome: { kind: "completed" },
-      },
-      { paseo: fakePaseo },
-    );
+      // Case D: Company session ships RELEASED v0.4.0 -> Synced as concise conclusion + details + paseo://agent/agt_company_lead!
+      await turnBefore(
+        {
+          agent: { id: "agt_company_lead", cwd: tmpDir, title: "管家总舵", background: false },
+          turnId: "t3",
+        },
+        { paseo: fakePaseo },
+      );
+      timelineReplyByAgent.agt_company_lead = releaseReport;
+      await turnAfter(
+        {
+          agent: { id: "agt_company_lead", cwd: tmpDir, title: "Paseo Bot v0.4.0 发版", background: false },
+          turnId: "t1",
+          outcome: { kind: "completed" },
+        },
+        { paseo: fakePaseo },
+      );
 
-    assert.equal(store.get().messages.length, 2);
-    const releaseBubble = store.get().messages[1];
-    assert.equal(releaseBubble.kind, "proactive");
-    // T-073: Normal release reports (<=1600 chars) are preserved complete in main bubble without chopping into invisible details
-    assert.ok(releaseBubble.text.length <= 1600);
-    assert.match(releaseBubble.text, /v0\.4\.0.*已正式发布上线/);
-    assert.equal(releaseBubble.text, releaseReport);
-    assert.ok(
-      releaseBubble.links.some(
-        (l) => l.url === "paseo://agent/agt_company_lead" && l.kind === "agent",
-      ),
-    );
-
-    await engine.stop();
+      assert.equal(store.get().messages.length, 2);
+      const releaseBubble = store.get().messages[1];
+      assert.equal(releaseBubble.kind, "proactive");
+      // T-073: Normal release reports (<=1600 chars) are preserved complete in main bubble without chopping into invisible details
+      assert.ok(releaseBubble.text.length <= 1600);
+      assert.match(releaseBubble.text, /v0\.4\.0.*已正式发布上线/);
+      assert.equal(releaseBubble.text, releaseReport);
+      assert.ok(
+        releaseBubble.links.some(
+          (l) => l.url === "paseo://agent/agt_company_lead" && l.kind === "agent",
+        ),
+      );
+    } finally {
+      await engine?.stop().catch(() => undefined);
+    }
   } finally {
     await fs.rm(tmpDir, { recursive: true, force: true });
   }

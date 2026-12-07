@@ -5,9 +5,6 @@ export const SCREEN_ID = "paseo-bot";
 export const SETTINGS_SCREEN_ID = "paseo-bot-settings";
 export const SIDEBAR_ITEM_ID = "paseo-bot";
 
-export const BOT_ALERT_TIMELINE_KIND = "paseo-bot-alert";
-export const BOT_APPROVAL_TIMELINE_KIND = "paseo-bot-approval";
-
 export const TriggerKindSchema = z.enum([
   "file_watch",
   "webhook",
@@ -594,18 +591,6 @@ export const resolveApprovalRpc = defineRpc({
   }),
 });
 
-export const manageWorkerRpc = defineRpc({
-  name: "bot.worker.manage",
-  input: z.object({
-    action: z.enum(["stop", "remove", "clear_finished"]),
-    workerId: z.string().optional(),
-  }),
-  output: z.object({
-    ok: z.boolean(),
-    removedCount: z.number().int().nonnegative().optional(),
-  }),
-});
-
 export const NativeScheduleUpsertInputSchema = z.object({
   id: z.string().optional(),
   name: z.string().min(1),
@@ -650,23 +635,6 @@ export const setGlobalPauseRpc = defineRpc({
   name: "bot.set_pause",
   input: z.object({ paused: z.boolean() }),
   output: z.object({ paused: z.boolean() }),
-});
-
-export const tidySessionsRpc = defineRpc({
-  name: "bot.sessions.tidy",
-  input: z.object({
-    mode: z.enum(["preview", "apply"]).default("preview"),
-    idleHours: z.number().int().min(0).max(720).optional(),
-    closedHours: z.number().int().min(0).max(720).optional(),
-    ensurePinnedHubs: z.boolean().optional(),
-    callerAgentId: z.string().optional(),
-  }),
-  output: z.object({
-    ok: z.boolean(),
-    actionCount: z.number().int().nonnegative(),
-    approvalId: z.string().optional(),
-    summary: z.string(),
-  }),
 });
 
 export const SendChatMessageInputSchema = z
@@ -840,6 +808,71 @@ export const testChannelBridgeRpc = defineRpc({
   }),
 });
 
+// M21 · Emergency Voice Alert Channel (generic client, disabled by default)
+export const VoiceAlertLogEntrySchema = z.object({
+  id: z.number().int().optional(),
+  createdAt: z.number().optional(),
+  source: z.string().optional(),
+  severity: z.string().optional(),
+  dedupKey: z.string().optional(),
+  phoneMasked: z.string().optional(),
+  ttsSummary: z.string().optional(),
+  status: z.string().optional(),
+  reason: z.string().optional(),
+});
+export type VoiceAlertLogEntryContract = z.output<typeof VoiceAlertLogEntrySchema>;
+
+export const VoiceAlertStatusOutputSchema = z.object({
+  ok: z.boolean(),
+  enabled: z.boolean(),
+  configured: z.boolean(),
+  muted: z.boolean().optional(),
+  dailyUsed: z.number().int().nonnegative().optional(),
+  dailyMax: z.number().int().nonnegative().optional(),
+  dedupSec: z.number().int().nonnegative().optional(),
+  minIntervalSec: z.number().int().nonnegative().optional(),
+  allowedPhonesMasked: z.array(z.string()).optional(),
+  recentLogs: z.array(VoiceAlertLogEntrySchema).optional(),
+  statusCode: z.number().int().optional(),
+  latencyMs: z.number().int().nonnegative().optional(),
+  error: z.string().optional(),
+});
+export type VoiceAlertStatusOutput = z.output<typeof VoiceAlertStatusOutputSchema>;
+
+export const getVoiceAlertStatusRpc = defineRpc({
+  name: "bot.voice_alert.status",
+  input: z.object({}),
+  output: VoiceAlertStatusOutputSchema,
+});
+
+export const TestVoiceAlertInputSchema = z.object({
+  dryRun: z.boolean().default(true),
+  title: z.string().max(80).optional(),
+  message: z.string().max(240).optional(),
+});
+export type TestVoiceAlertInput = z.output<typeof TestVoiceAlertInputSchema>;
+
+export const TestVoiceAlertOutputSchema = z.object({
+  ok: z.boolean(),
+  status: z.enum(["sent", "dry_run", "suppressed", "failed", "unconfigured"]),
+  suppressed: z.boolean().optional(),
+  reason: z.string().optional(),
+  phoneMasked: z.string().optional(),
+  ttsText: z.string().optional(),
+  logId: z.number().int().optional(),
+  deviceId: z.number().int().optional(),
+  statusCode: z.number().int().optional(),
+  latencyMs: z.number().int().nonnegative().optional(),
+  error: z.string().optional(),
+});
+export type TestVoiceAlertOutput = z.output<typeof TestVoiceAlertOutputSchema>;
+
+export const testVoiceAlertRpc = defineRpc({
+  name: "bot.voice_alert.test",
+  input: TestVoiceAlertInputSchema,
+  output: TestVoiceAlertOutputSchema,
+});
+
 // Memory & Contextual Intent v2 (M9 · Local Hierarchical Memory Graph)
 export const MemoryFactCategorySchema = z.enum([
   "preference",
@@ -863,6 +896,8 @@ export const MemoryFactSchema = z.object({
   updatedAt: z.string(),
   invalidatedAt: z.string().optional(),
   supersededBy: z.string().optional(),
+  pinned: z.boolean().optional(),
+  archivedAt: z.string().optional(),
 });
 export type MemoryFact = z.output<typeof MemoryFactSchema>;
 
@@ -889,6 +924,7 @@ export type ActiveThreadContext = z.output<typeof ActiveThreadContextSchema>;
 export const ListMemoryFactsInputSchema = z.object({
   query: z.string().optional(),
   limit: z.number().int().min(1).max(200).optional(),
+  includeArchived: z.boolean().optional(),
 });
 export type ListMemoryFactsInput = z.output<typeof ListMemoryFactsInputSchema>;
 
@@ -896,6 +932,7 @@ export const ListMemoryFactsOutputSchema = z.object({
   facts: z.array(MemoryFactSchema),
   edges: z.array(MemoryEdgeSchema),
   activeContext: ActiveThreadContextSchema.optional(),
+  archivedCount: z.number().int().nonnegative().default(0),
 });
 export type ListMemoryFactsOutput = z.output<typeof ListMemoryFactsOutputSchema>;
 
@@ -903,6 +940,29 @@ export const listMemoryFactsRpc = defineRpc({
   name: "bot.memory.list_facts",
   input: ListMemoryFactsInputSchema,
   output: ListMemoryFactsOutputSchema,
+});
+
+export const UpdateMemoryFactInputSchema = z.object({
+  id: z.string().min(1),
+  content: z.string().min(1).max(500).optional(),
+  category: MemoryFactCategorySchema.optional(),
+  pinned: z.boolean().optional(),
+  archived: z.boolean().optional(),
+});
+export type UpdateMemoryFactInput = z.output<typeof UpdateMemoryFactInputSchema>;
+
+export const UpdateMemoryFactOutputSchema = z.object({
+  ok: z.boolean(),
+  fact: MemoryFactSchema.optional(),
+  total: z.number().int().nonnegative(),
+  archivedCount: z.number().int().nonnegative(),
+});
+export type UpdateMemoryFactOutput = z.output<typeof UpdateMemoryFactOutputSchema>;
+
+export const updateMemoryFactRpc = defineRpc({
+  name: "bot.memory.update_fact",
+  input: UpdateMemoryFactInputSchema,
+  output: UpdateMemoryFactOutputSchema,
 });
 
 export const deleteMemoryFactRpc = defineRpc({

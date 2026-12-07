@@ -122,10 +122,7 @@ function mapParamToSection(drawer?: string, tab?: string): ManagementDrawerSecti
   const c = (drawer || tab || "").trim().toLowerCase();
   if (!c || c === "inbox" || c === "chat") return null;
   if (c === "rules" || c === "missions" || c === "schedules") return "rules";
-  if (c === "approvals") return "approvals";
-  if (c === "memory") return "memory";
-  if (c === "workers") return "workers";
-  if (c === "routing" || c === "status") return "routing";
+  if (c === "memory" || c === "mem") return "memory";
   return null;
 }
 
@@ -369,11 +366,9 @@ export function BotConsoleScreen({ theme, layout, params, navigation }: PluginSc
     providers: CatalogProvider[];
   }>({ defaultProvider: DEFAULT_BOT_SETTINGS.execProvider, providers: [] });
   const [loadingModels, setLoadingModels] = useState(false);
-  const requestedModelsOnceRef = useRef(false);
 
   const fetchModelCatalog = useCallback(
     async (refresh = false) => {
-      requestedModelsOnceRef.current = true;
       setLoadingModels(true);
       try {
         setModelCatalog(await listModels({ refresh }));
@@ -398,18 +393,6 @@ export function BotConsoleScreen({ theme, layout, params, navigation }: PluginSc
     }, 220);
     return () => clearTimeout(timer);
   }, [drawerMounted, drawerOpen]);
-
-  // Lazy-load model catalog only when user opens Routing drawer section or ModelPickerModal
-  useEffect(() => {
-    if (
-      drawerOpen &&
-      drawerSection === "routing" &&
-      !requestedModelsOnceRef.current &&
-      modelCatalog.providers.length === 0
-    ) {
-      void fetchModelCatalog(false);
-    }
-  }, [drawerOpen, drawerSection, fetchModelCatalog, modelCatalog.providers.length]);
 
   useEffect(() => {
     const reqSection = consumeRequestedDrawerSection();
@@ -473,7 +456,6 @@ export function BotConsoleScreen({ theme, layout, params, navigation }: PluginSc
         thinking={isChatSending || slice.lastIsThinking}
         t={t}
         onOpenDrawer={() => {
-          if (slice.pendingApprovalCount > 0) setDrawerSection("approvals");
           setDrawerMounted(true);
           setDrawerOpen(true);
         }}
@@ -515,8 +497,6 @@ export function BotConsoleScreen({ theme, layout, params, navigation }: PluginSc
           onClose={() => setDrawerOpen(false)}
           theme={theme}
           compact={layout.compact}
-          modelProviders={modelCatalog.providers}
-          timeLabels={timeLabels}
           t={t}
           onOpenNewMission={() =>
             setMissionModal({ open: true, editingTrigger: null, editingSchedule: null })
@@ -528,7 +508,6 @@ export function BotConsoleScreen({ theme, layout, params, navigation }: PluginSc
             setMissionModal({ open: true, editingTrigger: null, editingSchedule: sched })
           }
           onOpenMemoryModal={() => setMemoryModalOpen(true)}
-          onOpenModelPicker={handleOpenModelPicker}
           onOpenAgent={openAgentSession}
         />
       ) : null}

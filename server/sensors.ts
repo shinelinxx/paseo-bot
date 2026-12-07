@@ -1,17 +1,14 @@
-import { execFile, spawn } from "node:child_process";
+import { spawn } from "node:child_process";
 import crypto from "node:crypto";
 import fs from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
-import { promisify } from "node:util";
 import type {
   EventSensorAvailability,
   EventSensorKind,
   EventSensorMode,
   EventSensorState,
 } from "../shared/contracts";
-
-const execFileAsync = promisify(execFile);
 
 export const MAX_SENSOR_SEEN_IDS = 200;
 export const MAX_SENSOR_TRIAGE_BATCH = 10;
@@ -96,7 +93,7 @@ export function createDefaultEventSensors(): EventSensorState[] {
     id: def.id,
     kind: def.kind,
     name: def.name,
-    mode: "poll",
+    mode: def.kind === "gmail" ? "webhook" : "poll",
     enabled: false,
     pollIntervalSec: def.pollIntervalSec,
     availability: "unconfigured",
@@ -564,7 +561,8 @@ export function buildSensorProactiveBubbles(
 }
 
 // ---------------------------------------------------------------------------
-// Built-in Read-Only Adapters: Gmail CLI & QQ Email MCP (stdio JSON-RPC)
+// Built-in Read-Only Adapter: QQ Email MCP (stdio JSON-RPC)
+// (Gmail uses real-time Webhook mode by default; legacy local Gmail CLI polling removed in M23/T-088)
 // ---------------------------------------------------------------------------
 
 async function fileExecutable(targetPath: string): Promise<boolean> {
@@ -584,135 +582,6 @@ async function fileExists(targetPath: string): Promise<boolean> {
     return false;
   }
 }
-
-async function resolveGmailBinary(ctx: SensorRuntimeContext): Promise<string | null> {
-  const pathEnv = ctx.loginPath || process.env.PATH || "";
-  const dirs = pathEnv.split(path.delimiter).filter(Boolean);
-  for (const dir of dirs) {
-    const candidate = path.join(dir, "gmail");
-    if (await fileExecutable(candidate)) return candidate;
-  }
-  const homeDir = ctx.homeDir || os.homedir();
-  const extraCandidates = [
-    path.join(homeDir, ".local", "bin", "gmail"),
-    path.join(homeDir, ".gemini", "config", "plugins", "gmail", "skills", "gmail", "scripts", "gmail"),
-    "/opt/homebrew/bin/gmail",
-    "/usr/local/bin/gmail",
-  ];
-  for (const candidate of extraCandidates) {
-    if (await fileExecutable(candidate)) return candidate;
-  }
-  return null;
-}
-
-export function parseGmailCliMessages(stdout: string): SensorMailEvent[] {
-  const trimmed = (stdout ?? "").trim();
-  if (!trimmed) return [];
-
-  try {
-    const parsed = JSON.parse(trimmed) as unknown;
-    const rawList: unknown[] = Array.isArray(parsed)
-      ? parsed
-      : parsed && typeof parsed === "object"
-        ? ((parsed as Record<string, unknown>).messages as unknown[]) ||
-          ((parsed as Record<string, unknown>).threads as unknown[]) ||
-          ((parsed as Record<string, unknown>).items as unknown[]) ||
-          []
-        : [];
-
-    const out: SensorMailEvent[] = [];
-    for (const item of rawList) {
-      if (!item || typeof item !== "object") continue;
-      const rec = item as Record<string, unknown>;
-      const id = String(rec.id ?? rec.messageId ?? rec.threadId ?? "").trim();
-      if (!id) continue;
-      const from = String(rec.from ?? rec.sender ?? "").trim();
-      const subject = String(rec.subject ?? rec.title ?? "").trim();
-      const snippet = String(rec.snippet ?? rec.preview ?? rec.summary ?? "").trim();
-      const date = typeof rec.date === "string" ? rec.date.trim() : undefined;
-      const labels = Array.isArray(rec.labels)
-        ? rec.labels.filter((l): l is string => typeof l === "string")
-        : Array.isArray(rec.labelIds)
-          ? rec.labelIds.filter((l): l is string => typeof l === "string")
-          : undefined;
-      out.push({
-        id,
-        from,
-        subject,
-        snippet: snippet.slice(0, MAX_SENSOR_SNIPPET_CHARS),
-        ...(date ? { date } : {}),
-        ...(labels ? { labels } : {}),
-      });
-    }
-    return out;
-  } catch {
-    return [];
-  }
-}
-
-export const gmailSensorAdapter: EventSensorAdapter = {
-  id: "sensor_gmail",
-  kind: "gmail",
-  defaultName: "Gmail",
-  defaultPollIntervalSec: 300,
-
-  async probe(ctx: SensorRuntimeContext): Promise<SensorProbeResult> {
-    const bin = await resolveGmailBinary(ctx);
-    if (!bin) {
-      return { availability: "unconfigured", note: "未检测到本机 gmail CLI" };
-    }
-    const timeoutMs = Math.min(ctx.timeoutMs ?? SENSOR_ADAPTER_TIMEOUT_MS, 15_000);
-    try {
-      await execFileAsync(bin, ["readonly", "search", "in:inbox", "--max", "1", "--json"], {
-        timeout: timeoutMs,
-        maxBuffer: 512 * 1024,
-        env: {
-          ...process.env,
-          ...(ctx.loginPath ? { PATH: ctx.loginPath } : {}),
-          AGY_UNATTENDED: "1",
-        },
-      });
-      return { availability: "ready", note: "已就绪" };
-    } catch (err) {
-      const stderr = String((err as { stderr?: unknown })?.stderr ?? "");
-      const stdout = String((err as { stdout?: unknown })?.stdout ?? "");
-      const msg = `${stdout}\n${stderr}\n${err instanceof Error ? err.message : String(err)}`;
-      if (/needs authentication|not signed in|no credentials found|auth login/i.test(msg)) {
-        return {
-          availability: "unconfigured",
-          note: "Gmail OAuth 受 Antigravity 沙箱边界限制（未在后台授权），建议优先开启 QQ 邮箱或配置转发",
-        };
-      }
-      return {
-        availability: "error",
-        note: `探测失败：${sanitizeSensorDiagnostic(stderr || (err instanceof Error ? err.message : String(err)))}`,
-      };
-    }
-  },
-
-  async fetchRecent(ctx: SensorRuntimeContext, limit: number): Promise<SensorMailEvent[]> {
-    const bin = await resolveGmailBinary(ctx);
-    if (!bin) {
-      throw new Error("未检测到本机 gmail CLI");
-    }
-    const safeLimit = Math.min(30, Math.max(1, Math.floor(limit)));
-    const timeoutMs = Math.min(ctx.timeoutMs ?? SENSOR_ADAPTER_TIMEOUT_MS, 15_000);
-    const { stdout } = await execFileAsync(
-      bin,
-      ["readonly", "search", "in:inbox", "--max", String(safeLimit), "--json"],
-      {
-        timeout: timeoutMs,
-        maxBuffer: 2 * 1024 * 1024,
-        env: {
-          ...process.env,
-          ...(ctx.loginPath ? { PATH: ctx.loginPath } : {}),
-          AGY_UNATTENDED: "1",
-        },
-      },
-    );
-    return parseGmailCliMessages(stdout);
-  },
-};
 
 async function resolveQqEmailMcpBinary(ctx: SensorRuntimeContext): Promise<string | null> {
   const pathEnv = ctx.loginPath || process.env.PATH || "";
@@ -1014,7 +883,6 @@ export const qqEmailSensorAdapter: EventSensorAdapter = {
 };
 
 export const BUILTIN_SENSOR_ADAPTERS: ReadonlyMap<EventSensorKind, EventSensorAdapter> = new Map([
-  [gmailSensorAdapter.kind, gmailSensorAdapter],
   [qqEmailSensorAdapter.kind, qqEmailSensorAdapter],
 ]);
 
@@ -1157,4 +1025,306 @@ export function buildForwardingConfirmationBubble(
       .filter(Boolean)
       .join("\n"),
   };
+}
+
+// T-081: 10-minute rolling deduplication window for related same-sender / same-topic emails
+// (e.g., binding verification code + binding success notification within 3 minutes),
+// with a hard circuit breaker that NEVER suppresses urgent risk escalations or forwarding confirmations.
+export const DEFAULT_EMAIL_DEDUP_WINDOW_MS = 10 * 60_000;
+const MAX_EMAIL_DEDUP_ENTRIES = 200;
+
+const URGENT_RISK_ESCALATION_EXTRA_RE =
+  /(?:账号被盗|账户被盗|盗号|风控拦截|风险提示|异常操作|非本人操作|强制下线|account\s+compromised|unauthorized\s+access|suspicious\s+activity)/iu;
+
+const PUBLIC_EMAIL_DOMAINS = new Set([
+  "gmail.com",
+  "googlemail.com",
+  "qq.com",
+  "foxmail.com",
+  "163.com",
+  "126.com",
+  "yeah.net",
+  "outlook.com",
+  "hotmail.com",
+  "live.com",
+  "icloud.com",
+  "me.com",
+  "yahoo.com",
+  "proton.me",
+  "protonmail.com",
+]);
+
+const SUBJECT_REPLY_PREFIX_RE = /^(?:(?:re|fwd?|fw|回复|答复|转发)\s*[:：]\s*)+/iu;
+const SUBJECT_BRACKET_TAG_RE = /^[\s【\[](?:[^】\]]{1,24})[】\]]\s*/u;
+const SUBJECT_STATUS_NOISE_RE =
+  /(?:验证码|校验码|动态码|安全码|一次性密码|确认码|通知|提醒|确认|成功|已完成|完成|已绑定|已解绑|已更新|已开启|已关闭|verification\s*code|verify\s*code|security\s*code|one-?time\s*(?:pass)?code|confirmation|confirmed|notification|notice|alert|reminder|succeeded|success(?:ful(?:ly)?)?|completed|verified|updated)/giu;
+
+const GENERIC_TOPIC_STOPWORDS = new Set([
+  "your",
+  "the",
+  "for",
+  "and",
+  "with",
+  "from",
+  "this",
+  "that",
+  "have",
+  "has",
+  "been",
+  "you",
+  "our",
+  "new",
+  "您的",
+  "你的",
+  "系统",
+  "消息",
+  "邮件",
+  "服务",
+  "关于",
+  "请查收",
+]);
+
+export interface NormalizedEmailSender {
+  address: string;
+  domain: string;
+  rootDomain: string;
+  isPublicDomain: boolean;
+}
+
+export interface NormalizedEmailTopic {
+  core: string;
+  tokens: string[];
+}
+
+export interface EmailDedupCheckResult {
+  suppressed: boolean;
+  reason?: "l0_window_dedup";
+  matchedEventId?: string;
+  bypassedRisk?: boolean;
+}
+
+/**
+ * T-081: Hard circuit breaker for urgent financial/security risk escalations.
+ * Emails matching margin calls, liquidations, freezes, unauthorized/unusual logins,
+ * or non-self operations MUST NEVER be suppressed by the 10-minute dedup window.
+ */
+export function isUrgentRiskEscalationEmail(
+  event: Pick<SensorMailEvent, "from" | "subject" | "snippet">,
+): boolean {
+  const combined = `${event.subject ?? ""}\n${event.snippet ?? ""}`;
+  return (
+    BROKER_HIGH_RISK_RE.test(combined) ||
+    SECURITY_ALERT_RE.test(combined) ||
+    URGENT_RISK_ESCALATION_EXTRA_RE.test(combined)
+  );
+}
+
+function extractRootDomain(domain: string): string {
+  const clean = domain.trim().toLowerCase().replace(/^\.+|\.+$/g, "");
+  if (!clean) return "";
+  const parts = clean.split(".").filter(Boolean);
+  if (parts.length <= 2) return clean;
+  const lastTwo = parts.slice(-2).join(".");
+  if (/^(?:co|com|org|net|gov|edu)\.[a-z]{2}$/.test(lastTwo) && parts.length >= 3) {
+    return parts.slice(-3).join(".");
+  }
+  return lastTwo;
+}
+
+export function normalizeEmailSenderKey(from: string): NormalizedEmailSender {
+  const raw = (from ?? "").trim().toLowerCase();
+  const angleMatch = /<([^<>\s@]+@[^<>\s@]+)>/.exec(raw);
+  const directMatch = angleMatch ?? /([a-z0-9._%+-]+@[a-z0-9.-]+\.[a-z]{2,})/i.exec(raw);
+  const address = (directMatch?.[1] ?? "").trim().toLowerCase();
+  const domain = address.includes("@") ? address.split("@")[1] ?? "" : "";
+  const rootDomain = extractRootDomain(domain);
+  const isPublicDomain = Boolean(
+    domain && (PUBLIC_EMAIL_DOMAINS.has(domain) || PUBLIC_EMAIL_DOMAINS.has(rootDomain)),
+  );
+  return { address, domain, rootDomain, isPublicDomain };
+}
+
+export function normalizeEmailSubjectTopic(subject: string): NormalizedEmailTopic {
+  let clean = (subject ?? "").trim();
+  // Strip repeated Re:/Fwd: and leading [Tag] / 【品牌】 prefixes
+  for (let i = 0; i < 4; i += 1) {
+    const next = clean
+      .replace(SUBJECT_REPLY_PREFIX_RE, "")
+      .replace(SUBJECT_BRACKET_TAG_RE, "")
+      .trim();
+    if (next === clean) break;
+    clean = next;
+  }
+
+  const stripped = clean
+    .replace(SUBJECT_STATUS_NOISE_RE, " ")
+    .replace(/#?\b\d{4,}\b/g, " ")
+    .replace(/[\p{P}\p{S}]+/gu, " ")
+    .toLowerCase()
+    .replace(/\s+/g, " ")
+    .trim();
+
+  const tokenSet = new Set<string>();
+  for (const part of stripped.split(" ")) {
+    if (!part) continue;
+    if (/^[a-z0-9]+$/i.test(part)) {
+      if (part.length >= 2 && !GENERIC_TOPIC_STOPWORDS.has(part)) {
+        tokenSet.add(part);
+      }
+      continue;
+    }
+    // Extract CJK bigrams & short runs so "邮箱绑定" and "绑定邮箱" overlap cleanly
+    const cjkRuns = part.match(/[\u4e00-\u9fff]+/g) ?? [];
+    for (const run of cjkRuns) {
+      if (run.length >= 2 && !GENERIC_TOPIC_STOPWORDS.has(run)) {
+        tokenSet.add(run);
+      }
+      for (let i = 0; i + 2 <= run.length; i += 1) {
+        const bg = run.slice(i, i + 2);
+        if (!GENERIC_TOPIC_STOPWORDS.has(bg)) tokenSet.add(bg);
+      }
+    }
+    const latinRuns = part.match(/[a-z0-9]{2,}/gi) ?? [];
+    for (const lr of latinRuns) {
+      if (!GENERIC_TOPIC_STOPWORDS.has(lr)) tokenSet.add(lr);
+    }
+  }
+
+  const core = stripped.replace(/\s+/g, "");
+  return { core, tokens: [...tokenSet] };
+}
+
+export function areEmailsRelatedWithinWindow(
+  a: { sender: NormalizedEmailSender; topic: NormalizedEmailTopic },
+  b: { sender: NormalizedEmailSender; topic: NormalizedEmailTopic },
+): boolean {
+  const sameAddress = Boolean(a.sender.address && a.sender.address === b.sender.address);
+  const sameNonPublicOrg = Boolean(
+    !a.sender.isPublicDomain &&
+      !b.sender.isPublicDomain &&
+      a.sender.rootDomain &&
+      a.sender.rootDomain === b.sender.rootDomain,
+  );
+
+  const coreA = a.topic.core;
+  const coreB = b.topic.core;
+  const topicExactOrSubstring =
+    Boolean(coreA && coreB) &&
+    (coreA === coreB ||
+      (coreA.length >= 2 && coreB.includes(coreA)) ||
+      (coreB.length >= 2 && coreA.includes(coreB)));
+
+  const setB = new Set(b.topic.tokens);
+  const sharedTokens = a.topic.tokens.filter((t) => setB.has(t));
+
+  if (sameAddress || sameNonPublicOrg) {
+    if (topicExactOrSubstring) return true;
+    if (sharedTokens.length >= 1) return true;
+    if (sameAddress && coreA.length < 2 && coreB.length < 2) return true;
+    return false;
+  }
+
+  // Different senders / public domains: only dedup if normalized topic core is long & identical
+  return coreA.length >= 6 && coreA === coreB;
+}
+
+interface RecentEmailDedupEntry {
+  sensorId: string;
+  eventId: string;
+  sender: NormalizedEmailSender;
+  topic: NormalizedEmailTopic;
+  recordedAtMs: number;
+}
+
+export class RecentEmailDedupWindow {
+  private readonly windowMs: number;
+  private entries: RecentEmailDedupEntry[] = [];
+
+  constructor(windowMs = DEFAULT_EMAIL_DEDUP_WINDOW_MS) {
+    this.windowMs = Math.max(1_000, windowMs);
+  }
+
+  private prune(nowMs: number): void {
+    const cutoff = nowMs - this.windowMs;
+    if (this.entries.length > 0) {
+      this.entries = this.entries.filter((e) => e.recordedAtMs >= cutoff);
+    }
+  }
+
+  checkAndRecord(
+    sensorId: string,
+    event: Pick<SensorMailEvent, "id" | "from" | "subject" | "snippet">,
+    nowMs = Date.now(),
+  ): EmailDedupCheckResult {
+    this.prune(nowMs);
+
+    const sender = normalizeEmailSenderKey(event.from);
+    const topic = normalizeEmailSubjectTopic(event.subject);
+
+    // Circuit breaker: forwarding confirmations & urgent risk escalations NEVER get suppressed
+    if (isEmailForwardingConfirmation(event) || isUrgentRiskEscalationEmail(event)) {
+      this.recordEntry({
+        sensorId,
+        eventId: event.id,
+        sender,
+        topic,
+        recordedAtMs: nowMs,
+      });
+      return { suppressed: false, bypassedRisk: true };
+    }
+
+    const match = this.entries.find(
+      (existing) =>
+        existing.sensorId === sensorId &&
+        areEmailsRelatedWithinWindow(
+          { sender: existing.sender, topic: existing.topic },
+          { sender, topic },
+        ),
+    );
+    if (match) {
+      return {
+        suppressed: true,
+        reason: "l0_window_dedup",
+        matchedEventId: match.eventId,
+      };
+    }
+
+    this.recordEntry({
+      sensorId,
+      eventId: event.id,
+      sender,
+      topic,
+      recordedAtMs: nowMs,
+    });
+    return { suppressed: false };
+  }
+
+  deduplicateBatch(
+    sensorId: string,
+    events: readonly SensorMailEvent[],
+    nowMs = Date.now(),
+  ): { kept: SensorMailEvent[]; suppressed: Array<{ event: SensorMailEvent; matchedEventId?: string }> } {
+    const kept: SensorMailEvent[] = [];
+    const suppressed: Array<{ event: SensorMailEvent; matchedEventId?: string }> = [];
+    for (const ev of events) {
+      const check = this.checkAndRecord(sensorId, ev, nowMs);
+      if (check.suppressed) {
+        suppressed.push({ event: ev, matchedEventId: check.matchedEventId });
+      } else {
+        kept.push(ev);
+      }
+    }
+    return { kept, suppressed };
+  }
+
+  clear(): void {
+    this.entries = [];
+  }
+
+  private recordEntry(entry: RecentEmailDedupEntry): void {
+    this.entries.push(entry);
+    if (this.entries.length > MAX_EMAIL_DEDUP_ENTRIES) {
+      this.entries = this.entries.slice(-MAX_EMAIL_DEDUP_ENTRIES);
+    }
+  }
 }

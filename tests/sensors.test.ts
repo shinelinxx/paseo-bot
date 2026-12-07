@@ -11,7 +11,6 @@ import {
   classifyL0EmailNoise,
   MAX_SENSOR_SEEN_IDS,
   parseEmailTriageResponse,
-  parseGmailCliMessages,
   parseQqEmailListPayload,
   sanitizeSensorDiagnostic,
   type EventSensorAdapter,
@@ -43,10 +42,10 @@ test("Legacy state.json without sensors loads cleanly with disabled defaults", a
 
   assert.equal(loaded.sensors.length, 2);
   assert.deepEqual(
-    loaded.sensors.map((s) => ({ id: s.id, kind: s.kind, enabled: s.enabled })),
+    loaded.sensors.map((s) => ({ id: s.id, kind: s.kind, mode: s.mode, enabled: s.enabled })),
     [
-      { id: "sensor_gmail", kind: "gmail", enabled: false },
-      { id: "sensor_qq_email", kind: "qq_email", enabled: false },
+      { id: "sensor_gmail", kind: "gmail", mode: "webhook", enabled: false },
+      { id: "sensor_qq_email", kind: "qq_email", mode: "poll", enabled: false },
     ],
   );
 
@@ -223,6 +222,12 @@ test("ProactiveEngine sensor pipeline: watermark -> L0/L1 triage -> proactive bu
     },
   });
 
+  // Explicitly set mock Gmail sensor to poll mode to exercise the L0->L1 poll funnel
+  await store.mutate((draft) => {
+    const g = draft.sensors.find((s) => s.id === "sensor_gmail");
+    if (g) g.mode = "poll";
+  });
+
   // 1. Probe availability (no notifications)
   const probed = await engine.probeEventSensors();
   assert.equal(probed.find((s) => s.id === "sensor_gmail")?.availability, "ready");
@@ -290,24 +295,6 @@ test("ProactiveEngine sensor pipeline: watermark -> L0/L1 triage -> proactive bu
 });
 
 test("Adapter payload parsers and diagnostic sanitizer work accurately", () => {
-  const gmailEvents = parseGmailCliMessages(
-    JSON.stringify({
-      messages: [
-        {
-          id: "18f01a",
-          from: "Cloudflare <billing@cloudflare.com>",
-          subject: "Receipt",
-          snippet: "Paid $20",
-          date: "2026-11-29",
-          labelIds: ["INBOX", "UNREAD"],
-        },
-      ],
-    }),
-  );
-  assert.equal(gmailEvents.length, 1);
-  assert.equal(gmailEvents[0].id, "18f01a");
-  assert.deepEqual(gmailEvents[0].labels, ["INBOX", "UNREAD"]);
-
   const qqEvents = parseQqEmailListPayload({
     content: [
       {

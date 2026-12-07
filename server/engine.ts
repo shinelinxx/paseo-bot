@@ -12,7 +12,6 @@ import {
 } from "@getpaseo/plugin/server";
 import type { AgentTimelineItem } from "@getpaseo/protocol/agent-types";
 import {
-  BOT_ALERT_TIMELINE_KIND,
   type ApprovalItem,
   type ApprovalRisk,
   type BeaconState,
@@ -33,6 +32,8 @@ import {
   type ListChatMessagesOutput,
   type ListMemoryFactsInput,
   type ListMemoryFactsOutput,
+  type UpdateMemoryFactInput,
+  type UpdateMemoryFactOutput,
   type NativeScheduleItem,
   type NativeScheduleUpsertInput,
   type ResolvedBotSnapshot,
@@ -135,6 +136,7 @@ import {
   BUILTIN_SENSOR_ADAPTERS,
   MAX_SENSOR_SEEN_IDS,
   MAX_WEBHOOK_EMAIL_SNIPPET_CHARS,
+  RecentEmailDedupWindow,
   WEBHOOK_SENSOR_READY_NOTE,
   WEBHOOK_SENSOR_UNCONFIGURED_NOTE,
   applySensorWatermarkAndL0Filter,
@@ -150,6 +152,12 @@ import {
   type SensorMailEvent,
   type WebhookEmailIngestPayload,
 } from "./sensors.ts";
+import {
+  VoiceAlertClient,
+  type VoiceAlertCallInput,
+  type VoiceAlertCallResult,
+  type VoiceAlertStatusResult,
+} from "./voice-alert.ts";
 import {
   buildConclusionSummary,
   buildImmediateAckText,
@@ -182,23 +190,6 @@ import {
   resolveScheduleCadenceArgs,
   sanitizeCrossWorkspaceScheduleFile,
 } from "./schedules.ts";
-import {
-  analyzeSessionsForTidy,
-  countTidyPlanActions,
-  executeTidyPlan,
-  extractTidyPlanIdFromPrompt,
-  isInternalBotTitle,
-  isProtectedCompanyAgent,
-  loadTidyPlan,
-  needsSessionAutoRename,
-  normalizeSessionTitleFast,
-  parseApprovedItemKeysFromMarkdown,
-  provisionalPromptTitle,
-  renamePaseoAgentViaCli,
-  renderTidyPlanMarkdown,
-  saveTidyPlan,
-  scoreSessionTopicSimilarity,
-} from "./tidy.ts";
 
 export interface RecordedL1Escalation {
   targetTier: "L2" | "L3";
@@ -619,6 +610,14 @@ export class ProactiveEngine {
   private readonly pollingTriggers = new Set<string>();
   private readonly pollingSensors = new Set<string>();
   private readonly pendingWebhookTriageTasks = new Set<Promise<void>>();
+  private readonly emailDedupWindow = new RecentEmailDedupWindow();
+  readonly voiceAlert: VoiceAlertClient = new VoiceAlertClient(() => ({
+    enabled: this.settings.voiceAlertEnabled,
+    baseUrl: this.settings.voiceAlertBaseUrl,
+    token: this.settings.voiceAlertToken,
+  }));
+  private readonly escalatedVoiceApprovalIds = new Set<string>();
+  private readonly voiceCriticalDedupAt = new Map<string, number>();
   private readonly sensorAdapters: ReadonlyMap<EventSensorKind, EventSensorAdapter>;
   private readonly sensorTriageRunner?: (prompt: string) => Promise<string>;
   private readonly memoryExtractorRunner?: (prompt: string) => Promise<string>;
@@ -726,8 +725,6 @@ export class ProactiveEngine {
   }
   private readonly reportedTurnAgents = new Set<string>();
   private readonly repeatInteractiveTurnAgents = new Set<string>();
-  private readonly autoRenamedAgents = new Set<string>();
-  private readonly duplicateHintedAgents = new Set<string>();
   private readonly pendingDispatches: PendingDispatch[] = [];
   private readonly regexCache = new Map<string, RegExp | null>();
   private readonly launchingWishWorkerIds = new Set<string>();
@@ -980,7 +977,13 @@ export class ProactiveEngine {
     return this.memoryGraph.listFacts({
       query: input.query,
       limit: input.limit,
+      includeArchived: input.includeArchived,
     });
+  }
+
+  async updateMemoryFact(input: UpdateMemoryFactInput): Promise<UpdateMemoryFactOutput> {
+    await this.ensureMemoryGraphBootstrapped().catch(() => undefined);
+    return this.memoryGraph.updateFact(input);
   }
 
   async deleteMemoryFact(id: string): Promise<{ ok: boolean }> {
@@ -1679,58 +1682,6 @@ export class ProactiveEngine {
     }
   }
 
-  async manageWorker(input: {
-    action: "stop" | "remove" | "clear_finished";
-    workerId?: string;
-  }): Promise<{ ok: boolean; removedCount?: number }> {
-    if (input.action === "clear_finished") {
-      let removedCount = 0;
-      await this.store.mutate((draft) => {
-        const before = draft.workers.length;
-        draft.workers = draft.workers.filter(
-          (w) => w.status === "running" || w.status === "permission",
-        );
-        removedCount = before - draft.workers.length;
-      });
-      await this.broadcastSnapshot();
-      return { ok: true, removedCount };
-    }
-
-    const targetId = input.workerId?.trim();
-    if (!targetId) return { ok: false };
-
-    if (input.action === "remove") {
-      let removed = false;
-      await this.store.mutate((draft) => {
-        const before = draft.workers.length;
-        draft.workers = draft.workers.filter((w) => w.id !== targetId);
-        removed = draft.workers.length < before;
-      });
-      if (removed) await this.broadcastSnapshot();
-      return { ok: removed, removedCount: removed ? 1 : 0 };
-    }
-
-    // stop running worker
-    const state = await this.store.load();
-    const foundWorker = state.workers.find((w) => w.id === targetId);
-    if (!foundWorker) return { ok: false };
-
-    if (this.paseo) {
-      await this.paseo.agents.ref(foundWorker.agentId).archive().catch(() => undefined);
-    }
-
-    const nowIso = new Date().toISOString();
-    await this.store.mutate((draft) => {
-      const w = draft.workers.find((item) => item.id === targetId);
-      if (w) {
-        w.status = "archived";
-        w.updatedAt = nowIso;
-      }
-    });
-    await this.broadcastSnapshot();
-    return { ok: true };
-  }
-
   subscribeSnapshots(listener: (snapshot: ResolvedBotSnapshot) => void): () => void {
     this.subscribers.add(listener);
     return () => {
@@ -2397,6 +2348,9 @@ export class ProactiveEngine {
 
       // Flush quiet-hours buffered outbound digest once quiet hours end
       void this.bridge.flushQuietDigestIfReady().catch(() => undefined);
+
+      // M21 (T-082): Escalate high-risk pending Sentinel approvals that exceeded timeout (once per approval)
+      void this.escalateTimedOutHighRiskApprovals(now).catch(() => undefined);
     } finally {
       this.schedulerTickInFlight = false;
     }
@@ -3866,81 +3820,6 @@ export class ProactiveEngine {
         if (found) target = { ...found };
       });
     } else if (input.decision === "approved" && this.paseo) {
-      const tidyPlanId =
-        extractTidyPlanIdFromPrompt(target.followUpPrompt) ??
-        extractTidyPlanIdFromPrompt(target.payloadPreview);
-
-      if (tidyPlanId) {
-        const plan = await loadTidyPlan(tidyPlanId);
-        if (plan) {
-          const approvedKeys = parseApprovedItemKeysFromMarkdown(target.followUpPrompt, plan);
-          const loginPath = await this.getLoginPath();
-          const execRes = await executeTidyPlan({
-            paseo: this.paseo,
-            plan,
-            approvedKeys,
-            loginPath,
-            markSelfWrite: (filePath) => this.store.markSelfWrite(filePath),
-          });
-          this.cachedRoutableAt = 0;
-          this.cachedWorkspaceDirsAt = 0;
-
-          const resultSummaryParts = [
-            execRes.pinnedHubs > 0 ? `置顶 ${execRes.pinnedHubs} 个常驻主工作区` : "",
-            execRes.renamedCount > 0 ? `规范重命名 ${execRes.renamedCount} 项` : "",
-            execRes.mergedClusters > 0 ? `合并 ${execRes.mergedClusters} 组同主题会话` : "",
-            execRes.archivedWorkspaces > 0 || execRes.archivedAgents > 0
-              ? `归档 ${execRes.archivedWorkspaces} 个工作区 / ${execRes.archivedAgents} 个旧会话`
-              : "",
-            execRes.obsidianNotesPaths.length > 0
-              ? `生成 ${execRes.obsidianNotesPaths.length} 篇知识库合并摘要`
-              : "",
-          ].filter(Boolean);
-          const summaryLine =
-            resultSummaryParts.length > 0
-              ? `已完成整理：${resultSummaryParts.join(" · ")}。`
-              : "未勾选任何待执行整理项。";
-          const detailLines =
-            execRes.errors.length > 0
-              ? `${summaryLine}\n\n部分跳过或异常：\n${execRes.errors.map((e) => `- ${e}`).join("\n")}`
-              : undefined;
-
-          const tidySummaryMsgId = createShortId("msg");
-          const tidySummaryNowIso = new Date().toISOString();
-          await this.store.mutate((draft) => {
-            for (const m of draft.messages) {
-              if (m.approvalId === input.id) {
-                m.unread = false;
-                m.status = "done";
-              }
-            }
-            draft.messages.push({
-              id: tidySummaryMsgId,
-              createdAt: tidySummaryNowIso,
-              role: "assistant",
-              kind: "chat",
-              text: summaryLine,
-              details: detailLines,
-              images: [],
-              links: [],
-              quickActions: [],
-              tier: "L0",
-              status: "done",
-              unread: false,
-            });
-          });
-          await this.broadcastSnapshot();
-          this.emitBridgeAssistantReply({
-            messageId: tidySummaryMsgId,
-            createdAt: tidySummaryNowIso,
-            text: summaryLine,
-            details: detailLines,
-            sourceKind: "tidy_approval_done",
-          });
-          return { ok: true, promotedTriggerName };
-        }
-      }
-
       const worker = await this.delegateTask({
         title: `Approved: ${target.title}`,
         cwd: target.cwd,
@@ -5542,48 +5421,6 @@ export class ProactiveEngine {
         });
         return { userMessageId: userMsg.id, assistantMessageId: noteId, tier: "L0" };
       }
-
-      const mode = decision.localCommand === "tidy_apply" ? "apply" : "preview";
-      const tidyRes = await this.tidySessions({ mode });
-      let assistantMessageId: string | undefined;
-      if (tidyRes.approvalId) {
-        const latest = this.store
-          .get()
-          .messages.find((m) => m.approvalId === tidyRes.approvalId);
-        assistantMessageId = latest?.id;
-      } else {
-        assistantMessageId = createShortId("msg");
-        const tidyNowIso = new Date().toISOString();
-        await this.store.mutate((draft) => {
-          draft.messages.push({
-            id: assistantMessageId!,
-            createdAt: tidyNowIso,
-            role: "assistant",
-            kind: "chat",
-            text: tidyRes.summary,
-            images: [],
-            links: [],
-            quickActions: [],
-            tier: "L0",
-            latencyMs: Math.max(0, Date.now() - startMs),
-            status: tidyRes.ok ? "done" : "error",
-            replyToMessageId: userMsg.id,
-            ...(bridgeMeta?.originChannel ? { originChannel: bridgeMeta.originChannel } : {}),
-            unread: false,
-          });
-        });
-        this.emitBridgeAssistantReply({
-          messageId: assistantMessageId,
-          createdAt: tidyNowIso,
-          text: tidyRes.summary,
-          status: tidyRes.ok ? "done" : "error",
-          sourceKind: "L0_tidy",
-          originChannel: bridgeMeta?.originChannel,
-          replyToExternalId: bridgeMeta?.replyToExternalId,
-        });
-      }
-      await this.broadcastSnapshot();
-      return { userMessageId: userMsg.id, assistantMessageId, tier: "L0" };
     }
 
     if (!this.paseo) {
@@ -6805,319 +6642,11 @@ export class ProactiveEngine {
     }
   }
 
-  private async maybeHintDuplicateSessionOnStart(
-    agent: { id: string; cwd: string; title: string | null; background: boolean },
-    turnId: string | null,
-    paseo: PaseoApi,
-  ): Promise<void> {
-    if (
-      !this.settings.duplicateSessionHintOnCreate ||
-      agent.background ||
-      this.duplicateHintedAgents.has(agent.id) ||
-      isInternalBotTitle(agent.title)
-    ) {
-      return;
-    }
-    try {
-      const ref = paseo.agents.ref(agent.id);
-      const snap = await ref.refresh().catch(() => null);
-      if (!snap || snap.agent.archivedAt) return;
-      const rec = snap.agent as unknown as Record<string, unknown>;
-      const labels = (rec.labels && typeof rec.labels === "object"
-        ? (rec.labels as Record<string, string>)
-        : {}) as Record<string, string>;
-      if (
-        labels["paseo-bot/role"] ||
-        labels["paseo.parent-agent-id"] ||
-        rec.parentAgentId ||
-        isProtectedCompanyAgent({ labels })
-      ) {
-        this.duplicateHintedAgents.add(agent.id);
-        return;
-      }
-
-      const page = await ref.timeline
-        .refetch({ direction: "after", projection: "projected", limit: 6 })
-        .catch(() => null);
-      const userEntries = (page?.entries ?? []).filter((e) => e.item.type === "user_message");
-      if (userEntries.length !== 1) {
-        if (userEntries.length > 1) this.duplicateHintedAgents.add(agent.id);
-        return;
-      }
-      if (turnId && userEntries[0].turnId && userEntries[0].turnId !== turnId) {
-        this.duplicateHintedAgents.add(agent.id);
-        return;
-      }
-
-      const firstPrompt =
-        userEntries[0].item.type === "user_message" ? userEntries[0].item.text.trim() : "";
-      if (!firstPrompt) return;
-      this.duplicateHintedAgents.add(agent.id);
-
-      const norm = normalizeSessionTitleFast({
-        currentTitle: snap.agent.title,
-        firstPrompt,
-        cwd: agent.cwd,
-      });
-
-      const candidates = await this.listRoutableAgentCandidates();
-      const sevenDaysAgo = Date.now() - 7 * 24 * 3_600_000;
-      let bestMatch: { candidate: (typeof candidates)[number]; score: number } | null = null;
-
-      for (const c of candidates) {
-        if (c.id === agent.id || c.updatedAtMs < sevenDaysAgo) continue;
-        if (isInternalBotTitle(c.title) || isProtectedCompanyAgent({ labels: c.labels })) continue;
-        const candNorm = normalizeSessionTitleFast({ currentTitle: c.title, cwd: c.cwd });
-        const score = scoreSessionTopicSimilarity(
-          { title: norm.title, firstPrompt, category: norm.category, cwd: agent.cwd },
-          { title: c.title || candNorm.title, category: candNorm.category, cwd: c.cwd },
-        );
-        if (score >= 42 && (!bestMatch || score > bestMatch.score)) {
-          bestMatch = { candidate: c, score };
-        }
-      }
-
-      if (!bestMatch) return;
-      const matched = bestMatch.candidate;
-      await ref.timeline
-        .append({
-          type: "plugin",
-          id: `dup-hint-${agent.id.slice(0, 8)}`,
-          kind: BOT_ALERT_TIMELINE_KIND,
-          version: 1,
-          data: {
-            feedId: `dup_${agent.id.slice(0, 8)}`,
-            level: "notify",
-            title: `检测到近期同主题会话：「${matched.title || matched.id.slice(0, 7)}」`,
-            summary: `同一目录下已有相关会话（\`${matched.id.slice(0, 7)}\`）。你可以直接切回原会话续接，或继续当前对话后用 \`/tidy\` 自动合并归档。`,
-            routedAgentId: matched.id,
-            routedAgentTitle: matched.title || matched.id.slice(0, 7),
-            actions: [],
-            createdAt: new Date().toISOString(),
-          },
-        })
-        .catch(() => undefined);
-    } catch {
-      // Non-blocking hint
-    }
-  }
-
-  private async maybeAutoRenameSessionAfterTurn(
-    agent: { id: string; cwd: string; title: string | null; background: boolean },
-    turnId: string | null,
-    paseo: PaseoApi,
-  ): Promise<void> {
-    if (
-      !this.settings.autoRenameOnFirstTurn ||
-      agent.background ||
-      this.autoRenamedAgents.has(agent.id) ||
-      isInternalBotTitle(agent.title)
-    ) {
-      return;
-    }
-    try {
-      const ref = paseo.agents.ref(agent.id);
-      const snap = await ref.refresh().catch(() => null);
-      if (!snap || snap.agent.archivedAt) return;
-      const rec = snap.agent as unknown as Record<string, unknown>;
-      const labels = (rec.labels && typeof rec.labels === "object"
-        ? (rec.labels as Record<string, string>)
-        : {}) as Record<string, string>;
-      if (
-        labels["paseo-bot/role"] ||
-        labels["paseo.parent-agent-id"] ||
-        rec.parentAgentId ||
-        isProtectedCompanyAgent({ labels })
-      ) {
-        this.autoRenamedAgents.add(agent.id);
-        return;
-      }
-
-      const currentTitle = typeof snap.agent.title === "string" ? snap.agent.title.trim() : "";
-      const headPage = await ref.timeline
-        .refetch({ direction: "after", projection: "projected", limit: 8 })
-        .catch(() => null);
-      const userMsgs = (headPage?.entries ?? []).filter((e) => e.item.type === "user_message");
-      if (userMsgs.length === 0) return;
-
-      const firstPrompt =
-        userMsgs[0].item.type === "user_message" ? userMsgs[0].item.text.trim() : "";
-      if (!needsSessionAutoRename(currentTitle, firstPrompt)) {
-        this.autoRenamedAgents.add(agent.id);
-        return;
-      }
-
-      let assistantReply = "";
-      const tailPage = await ref.timeline
-        .refetch({ direction: "tail", limit: 1, wholeTurns: true })
-        .catch(() => null);
-      const matching = turnId
-        ? (tailPage?.entries ?? []).filter((e) => e.turnId === turnId)
-        : (tailPage?.entries ?? []);
-      assistantReply = extractAssistantText(matching.map((e) => e.item));
-
-      const norm = normalizeSessionTitleFast({
-        currentTitle,
-        firstPrompt,
-        assistantReply,
-        cwd: snap.agent.cwd || agent.cwd,
-      });
-      this.autoRenamedAgents.add(agent.id);
-      if (!norm.title || norm.title === currentTitle) return;
-
-      const loginPath = await this.getLoginPath();
-      await renamePaseoAgentViaCli({
-        agentId: agent.id,
-        title: norm.title,
-        labels: { "tidy.category": norm.category },
-        loginPath,
-      });
-
-      const wsId = snap.agent.workspaceId;
-      if (wsId) {
-        const wsHandle = paseo.workspaces.ref(wsId);
-        const wsSnap = await wsHandle.refresh().catch(() => null);
-        const wsTitle = (wsSnap?.title ?? "").trim();
-        const prov = provisionalPromptTitle(firstPrompt);
-        if (
-          wsSnap &&
-          wsSnap.workspaceKind !== "worktree" &&
-          !wsSnap.pinnedAt &&
-          (!wsTitle || wsTitle === currentTitle || (prov && wsTitle === prov))
-        ) {
-          await wsHandle.setTitle(norm.title).catch(() => undefined);
-        }
-      }
-      this.cachedRoutableAt = 0;
-    } catch {
-      // Non-blocking auto-rename
-    }
-  }
-
-  async tidySessions(input?: {
-    mode?: "preview" | "apply";
-    idleHours?: number;
-    closedHours?: number;
-    ensurePinnedHubs?: boolean;
-    callerAgentId?: string;
-  }): Promise<{
-    ok: boolean;
-    actionCount: number;
-    approvalId?: string;
-    summary: string;
-  }> {
-    if (!this.paseo) {
-      return {
-        ok: false,
-        actionCount: 0,
-        summary: "Paseo daemon 尚未连接，请稍后重试。",
-      };
-    }
-
-    const mode = input?.mode ?? "preview";
-    const state = await this.store.load();
-    const plan = await analyzeSessionsForTidy({
-      paseo: this.paseo,
-      chiefAgentId: state.chiefAgentId,
-      chiefWorkspaceId: state.chiefWorkspaceId,
-      callerAgentId: input?.callerAgentId,
-      idleArchiveHours: input?.idleHours ?? this.settings.tidyIdleArchiveHours,
-      closedArchiveHours: input?.closedHours,
-      ensurePinnedHubs: input?.ensurePinnedHubs ?? true,
-      writeObsidianDigest: this.settings.tidyWriteObsidianDigest,
-      homeCwd: this.settings.homeCwd,
-    });
-
-    const actionCount = countTidyPlanActions(plan);
-    if (actionCount === 0) {
-      return {
-        ok: true,
-        actionCount: 0,
-        summary: `已扫描 ${plan.scannedWorkspaces} 个工作区与 ${plan.scannedAgents} 个会话，当前均已规范整洁，无需整理。`,
-      };
-    }
-
-    await saveTidyPlan(plan);
-    const markdown = renderTidyPlanMarkdown(plan);
-    const parts = [
-      plan.hubs.length > 0 ? `置顶 ${plan.hubs.length} 个常驻主工作区` : "",
-      plan.renames.length > 0 ? `规范重命名 ${plan.renames.length} 项` : "",
-      plan.merges.length > 0 ? `合并归档 ${plan.merges.length} 组同主题会话` : "",
-      plan.archives.length > 0 ? `清理 ${plan.archives.length} 项空壳/完结会话` : "",
-    ].filter(Boolean);
-    const headlineSummary = `扫描 ${plan.scannedWorkspaces} 个工作区 · 拟${parts.join("、")}。`;
-
-    if (mode === "apply") {
-      const loginPath = await this.getLoginPath();
-      const execRes = await executeTidyPlan({
-        paseo: this.paseo,
-        plan,
-        loginPath,
-        markSelfWrite: (filePath) => this.store.markSelfWrite(filePath),
-      });
-      this.cachedRoutableAt = 0;
-      this.cachedWorkspaceDirsAt = 0;
-      const doneText = [
-        execRes.pinnedHubs > 0 ? `置顶 ${execRes.pinnedHubs} 个常驻主工作区` : "",
-        execRes.renamedCount > 0 ? `重命名 ${execRes.renamedCount} 项` : "",
-        execRes.mergedClusters > 0 ? `合并 ${execRes.mergedClusters} 组同主题会话` : "",
-        execRes.archivedWorkspaces > 0 || execRes.archivedAgents > 0
-          ? `归档 ${execRes.archivedWorkspaces} 个工作区 / ${execRes.archivedAgents} 个会话`
-          : "",
-      ]
-        .filter(Boolean)
-        .join(" · ");
-      const summary = `已完成会话整理：${doneText || "无变更"}。`;
-      await this.pushFeed({
-        level: "notify",
-        title: "已完成工作区与会话整理",
-        summary,
-        details: markdown,
-        notifyDesktop: false,
-        appendChiefTimeline: true,
-      });
-      return { ok: true, actionCount, summary };
-    }
-
-    // Deduplicate any older pending tidy approval cards so the Approvals tab stays clean
-    await this.store.mutate((draft) => {
-      for (const a of draft.approvals) {
-        if (
-          a.status === "pending" &&
-          extractTidyPlanIdFromPrompt(a.followUpPrompt)
-        ) {
-          a.status = "rejected";
-          a.resolvedAt = new Date().toISOString();
-          a.decisionNote = "已被最新生成的整理预览覆盖";
-        }
-      }
-    });
-
-    const approval = await this.createApproval({
-      title: "工作区与会话整理预览",
-      actionSummary: headlineSummary,
-      payloadPreview: markdown,
-      payloadLanguage: "markdown",
-      riskLevel: "low",
-      followUpPrompt: markdown,
-      cwd: this.settings.homeCwd,
-      sourceAgentId: input?.callerAgentId,
-    });
-
-    return {
-      ok: true,
-      actionCount,
-      approvalId: approval.id,
-      summary: headlineSummary,
-    };
-  }
-
   private attachLifecycleHooks(server: PluginServerContext): void {
-    const rmTurnBefore = server.addHook("agent.turn.before", async ({ agent, turnId }, { paseo }) => {
+    const rmTurnBefore = server.addHook("agent.turn.before", async ({ agent }, { paseo }) => {
       this.attachPaseo(paseo);
       this.reportedTurnAgents.delete(agent.id);
       if (agent.background) return;
-      void this.maybeHintDuplicateSessionOnStart(agent, turnId, paseo);
       const worker = this.store
         .get()
         .workers.find((w) => w.agentId === agent.id && w.status !== "archived");
@@ -7144,9 +6673,6 @@ export class ProactiveEngine {
         const wasRepeatTurnInMemory = this.repeatInteractiveTurnAgents.has(agent.id);
         this.repeatInteractiveTurnAgents.delete(agent.id);
         if (agent.background) return;
-        if (outcome.kind === "completed") {
-          void this.maybeAutoRenameSessionAfterTurn(agent, turnId, paseo);
-        }
 
         const worker = this.store
           .get()
@@ -7267,6 +6793,7 @@ export class ProactiveEngine {
               labels: agentLabels,
               isRepeatInteractiveTurn: false,
               pendingCoordinatorReport: true,
+              hasActiveUserRequest: true,
             });
             if (!streamDecision.shouldSync) return;
 
@@ -7406,6 +6933,7 @@ export class ProactiveEngine {
           }
 
           const hasQueuedPending = this.requestQueue.hasPendingForAgent(worker.agentId);
+          const hasActiveUserRequest = Boolean(worker.pendingCoordinatorReport || hasQueuedPending);
           const streamDecision = evaluateWorkerTurnForStream({
             text: cleanedWorkerReply,
             title: effectiveTitle,
@@ -7413,7 +6941,8 @@ export class ProactiveEngine {
             labels: agentLabels,
             isRepeatInteractiveTurn,
             workerId: worker.id,
-            pendingCoordinatorReport: Boolean(worker.pendingCoordinatorReport || hasQueuedPending),
+            pendingCoordinatorReport: hasActiveUserRequest,
+            hasActiveUserRequest,
           });
 
           if (!streamDecision.shouldSync) {
@@ -7479,6 +7008,15 @@ export class ProactiveEngine {
               chiefId = draft.chiefAgentId;
             },
           });
+
+          // M21 (T-082): Optional P0 critical error/incident auto-escalation (strictly gated)
+          if (streamDecision.reason === "urgent_incident_or_alert") {
+            void this.maybeEscalateCriticalErrorVoiceAlert({
+              dedupKey: `critical:${worker.agentId}`,
+              title: cleanTitle || "线上严重告警",
+              message: condensed.text,
+            }).catch(() => undefined);
+          }
         }
 
         if (worker.notifyChiefOnFinish && chiefId && chiefId !== agent.id) {
@@ -7906,7 +7444,12 @@ export class ProactiveEngine {
         return { ok: true, initialWatermark: true, l0Filtered: 0, notified: 0 };
       }
 
-      if (stage1.candidates.length === 0) {
+      // T-081: 10-minute rolling same-sender / same-topic dedup across batch & recent polls
+      const batchDedup = this.emailDedupWindow.deduplicateBatch(sensorId, stage1.candidates);
+      const totalL0Filtered = stage1.l0FilteredCount + batchDedup.suppressed.length;
+      const triageCandidates = batchDedup.kept;
+
+      if (triageCandidates.length === 0) {
         await this.store.mutate((draft) => {
           const target = draft.sensors.find((s) => s.id === sensorId);
           if (!target) return;
@@ -7917,13 +7460,13 @@ export class ProactiveEngine {
           target.availabilityNote = "已就绪";
           target.lastError = undefined;
           target.checkedCount += 1;
-          target.filteredCount += stage1.l0FilteredCount;
-          if (stage1.l0FilteredCount > 0) {
-            draft.routingTelemetry.l0Hits += stage1.l0FilteredCount;
+          target.filteredCount += totalL0Filtered;
+          if (totalL0Filtered > 0) {
+            draft.routingTelemetry.l0Hits += totalL0Filtered;
           }
         });
         await this.broadcastSnapshot();
-        return { ok: true, l0Filtered: stage1.l0FilteredCount, notified: 0 };
+        return { ok: true, l0Filtered: totalL0Filtered, notified: 0 };
       }
 
       // Stage 2: L1 fast semantic triage
@@ -7938,7 +7481,7 @@ export class ProactiveEngine {
           userName,
           sensorName: sensor.name,
           memoryContent,
-          candidates: stage1.candidates,
+          candidates: triageCandidates,
         },
         { promptsDir: this.promptsDir },
       );
@@ -7956,10 +7499,10 @@ export class ProactiveEngine {
           target.checkedCount += 1;
         });
         await this.broadcastSnapshot();
-        return { ok: false, l0Filtered: stage1.l0FilteredCount, notified: 0, error: errMsg };
+        return { ok: false, l0Filtered: totalL0Filtered, notified: 0, error: errMsg };
       }
 
-      const candidateIds = new Set(stage1.candidates.map((c) => c.id));
+      const candidateIds = new Set(triageCandidates.map((c) => c.id));
       const decisions = parseEmailTriageResponse(rawTriageText, candidateIds);
       if (!decisions) {
         const errMsg = "L1 初筛输出非标准 JSON，已降级静默";
@@ -7971,14 +7514,14 @@ export class ProactiveEngine {
           target.checkedCount += 1;
         });
         await this.broadcastSnapshot();
-        return { ok: false, l0Filtered: stage1.l0FilteredCount, notified: 0, error: errMsg };
+        return { ok: false, l0Filtered: totalL0Filtered, notified: 0, error: errMsg };
       }
 
-      const eventsById = new Map(stage1.candidates.map((c) => [c.id, c]));
+      const eventsById = new Map(triageCandidates.map((c) => [c.id, c]));
       const bubbles = buildSensorProactiveBubbles(sensor.name, decisions, eventsById, userName);
       const l1NotifiedEventCount = bubbles.reduce((acc, b) => acc + b.eventIds.length, 0);
-      const l1IgnoredCount = Math.max(0, stage1.candidates.length - l1NotifiedEventCount);
-      const totalFiltered = stage1.l0FilteredCount + l1IgnoredCount;
+      const l1IgnoredCount = Math.max(0, triageCandidates.length - l1NotifiedEventCount);
+      const totalFiltered = totalL0Filtered + l1IgnoredCount;
 
       await this.store.mutate((draft) => {
         const target = draft.sensors.find((s) => s.id === sensorId);
@@ -7995,8 +7538,8 @@ export class ProactiveEngine {
         if (bubbles.length > 0) {
           target.lastEventAt = nowIso;
         }
-        if (stage1.l0FilteredCount > 0) {
-          draft.routingTelemetry.l0Hits += stage1.l0FilteredCount;
+        if (totalL0Filtered > 0) {
+          draft.routingTelemetry.l0Hits += totalL0Filtered;
         }
         draft.routingTelemetry.l1Hits += 1;
       });
@@ -8021,7 +7564,7 @@ export class ProactiveEngine {
 
       return {
         ok: true,
-        l0Filtered: stage1.l0FilteredCount,
+        l0Filtered: totalL0Filtered,
         notified: bubbles.length,
       };
     } finally {
@@ -8104,6 +7647,7 @@ export class ProactiveEngine {
 
     // 2. Forwarding confirmation fast-path (bypass L0 OTP/noreply filter & L1 ignore risk)
     if (isEmailForwardingConfirmation(event)) {
+      this.emailDedupWindow.checkAndRecord(sensor.id, event);
       const userName = this.getEffectiveUserName(state);
       const bubble = buildForwardingConfirmationBubble(sensor.name, event, userName);
       await this.store.mutate((draft) => {
@@ -8156,6 +7700,36 @@ export class ProactiveEngine {
       return {
         statusCode: 200,
         body: { ok: true, status: "filtered_l0", reason: l0Reason, sensorId: sensor.id, id: event.id },
+      };
+    }
+
+    // 3.5 T-081: 10-minute rolling same-sender / same-topic dedup (0 Token; urgent risk always bypasses)
+    const windowDedup = this.emailDedupWindow.checkAndRecord(sensor.id, event);
+    if (windowDedup.suppressed) {
+      await this.store.mutate((draft) => {
+        const target = draft.sensors.find((s) => s.id === sensor.id);
+        if (!target) return;
+        target.seenIds = nextSeenIds;
+        target.watermark = event.id;
+        target.lastCheckedAt = nowIso;
+        target.availability = "ready";
+        target.availabilityNote = WEBHOOK_SENSOR_READY_NOTE;
+        target.lastError = undefined;
+        target.checkedCount += 1;
+        target.filteredCount += 1;
+        draft.routingTelemetry.l0Hits += 1;
+      });
+      await this.broadcastSnapshot();
+      return {
+        statusCode: 200,
+        body: {
+          ok: true,
+          status: "deduplicated_window",
+          reason: windowDedup.reason ?? "l0_window_dedup",
+          matchedEventId: windowDedup.matchedEventId,
+          sensorId: sensor.id,
+          id: event.id,
+        },
       };
     }
 
@@ -8290,6 +7864,129 @@ export class ProactiveEngine {
   }> {
     const state = await this.store.load();
     return this.bridge.testConnection(this.getEffectiveButlerName(state));
+  }
+
+  async triggerVoiceAlert(input: VoiceAlertCallInput): Promise<VoiceAlertCallResult> {
+    return this.voiceAlert.callAlert(input);
+  }
+
+  async getVoiceAlertStatus(): Promise<VoiceAlertStatusResult> {
+    return this.voiceAlert.getStatus();
+  }
+
+  async testVoiceAlert(input?: {
+    dryRun?: boolean;
+    title?: string;
+    message?: string;
+  }): Promise<VoiceAlertCallResult> {
+    const dryRun = input?.dryRun ?? true;
+    return this.voiceAlert.callAlert({
+      source: "paseo-bot",
+      severity: "normal",
+      title: input?.title?.trim() || "Paseo Bot 演练自检",
+      message:
+        input?.message?.trim() ||
+        "这是一次 Paseo Bot 紧急电话告警通道连通性与护栏演练自检。",
+      dedupKey: dryRun ? "dry-run:self-test" : `manual-test:${Date.now()}`,
+      bypassMute: false,
+      dryRun,
+    });
+  }
+
+  /**
+   * M21 (T-082): Single-shot voice alert escalation for high-risk pending Sentinel approvals
+   * that have waited >= `voiceAlertApprovalEscalateMin` minutes.
+   */
+  async escalateTimedOutHighRiskApprovals(nowMs = Date.now()): Promise<number> {
+    if (
+      !this.settings.voiceAlertEnabled ||
+      this.settings.voiceAlertApprovalEscalateMin <= 0 ||
+      !this.settings.voiceAlertBaseUrl.trim() ||
+      !this.settings.voiceAlertToken.trim()
+    ) {
+      return 0;
+    }
+
+    const thresholdMs = this.settings.voiceAlertApprovalEscalateMin * 60_000;
+    const state = this.store.get();
+    const pendingHigh = state.approvals.filter(
+      (a) =>
+        a.status === "pending" &&
+        a.riskLevel === "high" &&
+        !this.escalatedVoiceApprovalIds.has(a.id),
+    );
+
+    if (this.escalatedVoiceApprovalIds.size > 200) {
+      const pendingIds = new Set(
+        state.approvals.filter((a) => a.status === "pending").map((a) => a.id),
+      );
+      for (const trackedId of this.escalatedVoiceApprovalIds) {
+        if (!pendingIds.has(trackedId)) {
+          this.escalatedVoiceApprovalIds.delete(trackedId);
+        }
+      }
+    }
+
+    let triggered = 0;
+    for (const approval of pendingHigh) {
+      const createdAtMs = Date.parse(approval.createdAt);
+      if (!Number.isFinite(createdAtMs) || nowMs - createdAtMs < thresholdMs) {
+        continue;
+      }
+      this.escalatedVoiceApprovalIds.add(approval.id);
+      const res = await this.voiceAlert.callAlert({
+        source: "paseo-bot",
+        severity: "critical",
+        title: "高危审批超时",
+        message: `${approval.title} 已超过 ${this.settings.voiceAlertApprovalEscalateMin} 分钟未确认，请及时查看处理。`,
+        dedupKey: `sentinel:${approval.id}`,
+        bypassMute: false,
+        dryRun: false,
+      });
+      if (res.ok) {
+        triggered += 1;
+      }
+    }
+    return triggered;
+  }
+
+  /**
+   * M21 (T-082): Optional P0 critical incident auto-escalation with local 600s dedup.
+   */
+  async maybeEscalateCriticalErrorVoiceAlert(
+    input: { dedupKey: string; title: string; message: string },
+    nowMs = Date.now(),
+  ): Promise<VoiceAlertCallResult | null> {
+    if (
+      !this.settings.voiceAlertEnabled ||
+      !this.settings.voiceAlertAutoOnCriticalError ||
+      !this.settings.voiceAlertBaseUrl.trim() ||
+      !this.settings.voiceAlertToken.trim()
+    ) {
+      return null;
+    }
+
+    const key = input.dedupKey.trim().slice(0, 128) || "critical:default";
+    const lastAt = this.voiceCriticalDedupAt.get(key) ?? 0;
+    if (lastAt > 0 && nowMs - lastAt < 600_000) {
+      return null;
+    }
+    this.voiceCriticalDedupAt.set(key, nowMs);
+    if (this.voiceCriticalDedupAt.size > 100) {
+      for (const [k, ts] of this.voiceCriticalDedupAt) {
+        if (nowMs - ts >= 600_000) this.voiceCriticalDedupAt.delete(k);
+      }
+    }
+
+    return this.voiceAlert.callAlert({
+      source: "paseo-bot",
+      severity: "critical",
+      title: input.title,
+      message: input.message,
+      dedupKey: key,
+      bypassMute: false,
+      dryRun: false,
+    });
   }
 
   async buildTaskProgressSummary(preferredAgentId?: string): Promise<{

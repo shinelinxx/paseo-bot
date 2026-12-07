@@ -60,7 +60,7 @@ export interface RoutingDecision {
   tier: RoutingTier;
   reason: RoutingReason;
   immediateAckText?: string;
-  localCommand?: "pause" | "resume" | "tidy_preview" | "tidy_apply";
+  localCommand?: "pause" | "resume";
   matchedTriggerId?: string;
   matchedTriggerName?: string;
   directSessionRoute?: FollowUpRouteDecision;
@@ -117,7 +117,6 @@ const LOCAL_PAUSE_RE =
   /^(?:\/pause|暂停全部后台规则|暂停后台规则|暂停自动规则|暂停所有规则)$/iu;
 const LOCAL_RESUME_RE =
   /^(?:\/resume|恢复后台规则|恢复全部后台规则|恢复自动规则|开启后台规则)$/iu;
-const LOCAL_TIDY_RE = /^\/tidy(?:\s+(preview|apply|now))?$/iu;
 
 const MEMORY_OR_MUTE_SIGNAL_RE =
   /(?:停用了|不用赎回|不用提醒|别再提醒|不再提醒|别推了?|不再推|以后别推|不要再推|换[成成了]|我换\s*[A-Za-z0-9_.-]+\s*了|改用|以后按|记住|帮我记一下|忽略.*提醒|静音)/iu;
@@ -321,15 +320,6 @@ export function classifyMessageTier(input: ClassifyMessageInput): RoutingDecisio
         tier: "L0",
         reason: "local_control_command",
         localCommand: "resume",
-      };
-    }
-    const tidyMatch = LOCAL_TIDY_RE.exec(cleanText);
-    if (tidyMatch) {
-      const modeArg = (tidyMatch[1] ?? "").toLowerCase();
-      return {
-        tier: "L0",
-        reason: "local_control_command",
-        localCommand: modeArg === "apply" || modeArg === "now" ? "tidy_apply" : "tidy_preview",
       };
     }
   }
@@ -691,7 +681,16 @@ const RELEASE_OR_MILESTONE_SIGNAL_RE =
   /(?:\bRELEASED\b|已发版|发版完成|正式发版|完成发版|版本发布|已发布|正式发布|已上线|正式上线|里程碑[^\n。]{0,18}(?:闭环|达成|收官|完成|交付)|已推送[^\n。]{0,24}\bmain\b|pushed\s+to\s+(?:origin\/)?main|(?:发布|上线|发版|release|shipped)\s*[：:·\s]*v\d+\.\d+(?:\.\d+)?|\bv\d+\.\d+(?:\.\d+)?(?![-\w]*baseline)\s*(?:版本)?\s*(?:已发版|已发布|已上线|正式发布|正式上线|发版|发布|上线|released|shipped))/iu;
 
 const COMPANY_TITLE_OR_ROLE_RE =
-  /(?:管家总舵|分流引擎部|气泡前端部|拟人调优部|质检验收部|(?:研发|前端|后端|测试|产品|设计|量化|风控|运维|总控|架构|调优|验收)部|总办|\bCEO\b|\bCTO\b|\bQA\b)/u;
+  /(?:管家总舵|项目负责人|分流引擎部|气泡前端部|拟人调优部|质检验收部|(?:研发|前端|后端|后台|测试|产品|设计|量化|风控|运维|总控|架构|调优|验收|品控)(?:部|组)|总办|\bCEO\b|\bCTO\b|\bQA\b)/u;
+
+const NEGATED_INCIDENT_PHRASE_RE =
+  /(?:(?:0|零|无|没有|未发现|未见|已解决|已修复|已消除|已根治|已清除)\s*(?:个|条|处|项)?\s*(?:线上)?(?:故障|异常|报错|错误|阻塞|告警|违规|中断|崩溃|回归|error|errors|failure|failures|warning|warnings|incident|blocker))/giu;
+
+const URGENT_INCIDENT_OR_ALERT_RE =
+  /(?:线上故障|生产故障|服务宕机|服务不可用|服务挂了|进程崩溃|致命错误|严重报错|严重异常|异常中断|持续报错|回滚失败|发布失败|部署失败|热重载失败|启动失败|无法恢复|触发熔断|阻塞需决策|被阻塞|处于阻塞|状态[：:]\s*BLOCKED\b|\bBLOCKED\b|VETO[^\n。]{0,20}(?:无法|人工|介入|升级)|需(?:要)?(?:老板|人工)(?:介入|处理|拍板|确认|审批)|待(?:你|老板)?(?:拍板|审批|确认)|service\s+down|outage|fatal\s+error|critical\s+alert|crash\s+loop|unrecoverable)/iu;
+
+const ROUTINE_DEV_COMPLETION_RE =
+  /(?:\bT-\d{2,4}\b|重构|瘦身|去重|热重载|热重启|单测全绿|门禁放行|\[GATE\]\s*PASS|已闭环|已验收结单|已完成自检|优化完成|代码清理|架构拆分|净减\s*\d+\s*行)/iu;
 
 const COMPANY_INTERMEDIATE_CONTENT_RE =
   /(?:\[(?:DISPATCH|HANDOFF|GATE|HEARTBEAT|ESCALATE|BOARD DIRECTIVE)\]|READY_FOR_GATE|原子工单派发|工单交付|质量与风控门禁|正在(?:派工|自测|排查|审阅|修复)|(?:派工|自测|排查|审阅)中)/iu;
@@ -717,6 +716,21 @@ export function hasReleaseOrMilestoneSignal(text: string, title = ""): boolean {
   return RELEASE_OR_MILESTONE_SIGNAL_RE.test(combined);
 }
 
+/**
+ * T-081: Detect genuine production incidents, blockers, unrecoverable errors,
+ * or explicit approval/escalation alerts while ignoring negated healthy statements
+ * like "0 error" / "无异常" / "已修复报错".
+ */
+export function hasUrgentIncidentOrAlertSignal(text: string, title = ""): boolean {
+  const combined = `${title}\n${text}`.replace(NEGATED_INCIDENT_PHRASE_RE, " ");
+  return URGENT_INCIDENT_OR_ALERT_RE.test(combined);
+}
+
+export function isRoutineDevCompletionSignal(text: string, title = ""): boolean {
+  const combined = `${title}\n${text}`;
+  return ROUTINE_DEV_COMPLETION_RE.test(combined) || RELEASE_OR_MILESTONE_SIGNAL_RE.test(combined);
+}
+
 export interface WorkerTurnStreamInput {
   text: string;
   title?: string;
@@ -725,6 +739,13 @@ export interface WorkerTurnStreamInput {
   isRepeatInteractiveTurn?: boolean;
   workerId?: string;
   pendingCoordinatorReport?: boolean;
+  /**
+   * T-081: Whether this completion corresponds to an active user-initiated request
+   * (e.g., explicit prompt / pending coordinator report / queued request).
+   * When explicitly `false`, non-urgent routine dev/release/refactor completions
+   * without incidents or approvals are silently recorded without proactive bubbles.
+   */
+  hasActiveUserRequest?: boolean;
 }
 
 export interface WorkerTurnStreamEvaluation {
@@ -732,6 +753,8 @@ export interface WorkerTurnStreamEvaluation {
   reason:
     | "failed_outcome"
     | "empty_or_placeholder"
+    | "urgent_incident_or_alert"
+    | "routine_dev_completion_silent"
     | "release_or_milestone"
     | "coordinator_completion"
     | "company_intermediate_turn"
@@ -741,11 +764,14 @@ export interface WorkerTurnStreamEvaluation {
 }
 
 /**
- * ADR-004 noise gate for `agent.turn.after` & historical feed projection:
+ * ADR-004 & T-081 noise gate for `agent.turn.after` & historical feed projection:
  * - Drops empty/placeholder completions ("处理完成。"), AI company intermediate choreography,
  *   and repeat chat turns inside interactive sessions.
- * - Passes through release/ship/milestone conclusions, failures, explicit coordinator
- *   handoff completions (skipping Turn-1 dispatch acks), and first-time delegated worker completions.
+ * - T-081: When `hasActiveUserRequest === false` (no active user-initiated request),
+ *   non-urgent routine T-xxx dev/release/refactor/reload completions without approvals or
+ *   production incidents/blockers are downgraded to silent status updates.
+ * - Always passes through failures, urgent incidents/blockers/alerts, and explicit
+ *   user-requested coordinator handoff completions.
  */
 export function evaluateWorkerTurnForStream(
   input: WorkerTurnStreamInput,
@@ -772,6 +798,10 @@ export function evaluateWorkerTurnForStream(
     return { shouldSync: true, reason: "coordinator_completion" };
   }
 
+  if (hasUrgentIncidentOrAlertSignal(rawText, title)) {
+    return { shouldSync: true, reason: "urgent_incident_or_alert" };
+  }
+
   const labels = input.labels ?? {};
   const hasCompanyLabel = Boolean(
     labels.company ||
@@ -782,9 +812,18 @@ export function evaluateWorkerTurnForStream(
   );
   const isCompanyOrIntermediate =
     hasCompanyLabel ||
+    Boolean(input.workerId?.startsWith("coord_")) ||
     COMPANY_TITLE_OR_ROLE_RE.test(title) ||
     COMPANY_INTERMEDIATE_CONTENT_RE.test(rawText) ||
     COMPANY_INTERMEDIATE_CONTENT_RE.test(title);
+
+  // T-081: Unsolicited routine dev/release/refactor/reload completions stay silent
+  if (
+    input.hasActiveUserRequest === false &&
+    (isCompanyOrIntermediate || isRoutineDevCompletionSignal(rawText, title))
+  ) {
+    return { shouldSync: false, reason: "routine_dev_completion_silent" };
+  }
 
   if (isCompanyOrIntermediate) {
     if (isRelease) {

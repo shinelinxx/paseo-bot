@@ -87,13 +87,6 @@ export interface BotHttpServerHost {
     statusCode: 200 | 202 | 404;
     body: Record<string, unknown>;
   }>;
-  tidySessions(input?: {
-    mode?: "preview" | "apply";
-    idleHours?: number;
-    closedHours?: number;
-    ensurePinnedHubs?: boolean;
-    callerAgentId?: string;
-  }): Promise<{ ok: boolean; actionCount: number; approvalId?: string; summary: string }>;
   dispatchTrigger(
     id: string,
     opts?: { reason: string; detail: string; manual?: boolean },
@@ -561,30 +554,6 @@ export async function handleBotHttpRequest(
       images: imgCheck.images.length > 0 ? (imgCheck.images as InboundChannelMessageInput["images"]) : undefined,
     });
     sendJson(202, result);
-    return;
-  }
-
-  if (parsedUrl.pathname === "/tidy" && (req.method ?? "POST").toUpperCase() === "POST") {
-    const secret = host.settings.webhookSecret.trim();
-    if (secret) {
-      const headerSecret =
-        String(req.headers["x-paseo-bot-secret"] ?? "").trim() ||
-        String(req.headers.authorization ?? "")
-          .replace(/^Bearer\s+/i, "")
-          .trim();
-      const expectedBuf = Buffer.from(secret, "utf8");
-      const actualBuf = Buffer.from(headerSecret, "utf8");
-      if (
-        expectedBuf.length !== actualBuf.length ||
-        !crypto.timingSafeEqual(expectedBuf, actualBuf)
-      ) {
-        sendJson(401, { ok: false, error: "Invalid webhook secret" });
-        return;
-      }
-    }
-    const modeParam = parsedUrl.searchParams.get("mode") === "apply" ? "apply" : "preview";
-    const result = await host.tidySessions({ mode: modeParam });
-    sendJson(result.ok ? 200 : 503, result);
     return;
   }
 

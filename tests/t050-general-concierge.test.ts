@@ -11,7 +11,6 @@ import {
 } from "../server/engine.ts";
 import { buildButlerExecSystemPrompt } from "../server/prompts.ts";
 import { BotStateStore } from "../server/storage.ts";
-import { isProtectedCompanyAgent } from "../server/tidy.ts";
 import { registerBotAgentTools } from "../server/tools.ts";
 import { DEFAULT_BOT_SETTINGS } from "../shared/settings.ts";
 
@@ -266,19 +265,8 @@ test("T-050: resident butler-general reuses when idle, spawns concurrent clone w
   }
 });
 
-test("T-050: tidy protection, full tool injection for butler-general/exec/tracked worker, list_projects & company-name handoff", async () => {
-  // 1. Tidy protection whitelist covers butler-general and paseo-bot/protected
-  assert.equal(
-    isProtectedCompanyAgent({ labels: { "paseo-bot/role": "butler-general" } }),
-    true,
-  );
-  assert.equal(
-    isProtectedCompanyAgent({ labels: { "paseo-bot/protected": "true" } }),
-    true,
-  );
-  assert.equal(isProtectedCompanyAgent({ labels: { "paseo-bot/role": "butler-exec" } }), false);
-
-  // 2. Tool injection & cross-project discovery/handoff
+test("T-050: full tool injection for butler-general/exec/tracked worker, list_projects & company-name handoff", async () => {
+  // Tool injection & cross-project discovery/handoff
   const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), "paseo-t050-tools-"));
   const homeDir = path.join(tmpDir, "home");
   const cardProjDir = path.join(tmpDir, "card-studio");

@@ -3,12 +3,12 @@ import {
   deleteMemoryFactRpc,
   deleteTriggerRpc,
   getBotSnapshotRpc,
+  getVoiceAlertStatusRpc,
   inboundChannelMessageRpc,
   listChatMessagesRpc,
   listMemoryFactsRpc,
   listModelsRpc,
   manageNativeScheduleRpc,
-  manageWorkerRpc,
   markMessagesReadRpc,
   probeEventSensorsRpc,
   resolveApprovalRpc,
@@ -17,10 +17,11 @@ import {
   sendChatMessageRpc,
   setGlobalPauseRpc,
   testChannelBridgeRpc,
-  tidySessionsRpc,
+  testVoiceAlertRpc,
   toggleTriggerRpc,
   updateButlerProfileRpc,
   updateEventSensorRpc,
+  updateMemoryFactRpc,
   upsertNativeScheduleRpc,
   upsertTriggerRpc,
   watchBotStateSubscription,
@@ -168,12 +169,6 @@ export default function contribute(server: PluginServerContext) {
     return engine.resolveApproval(input);
   });
 
-  server.handle(manageWorkerRpc, async (input, { paseo }) => {
-    engine.attachPaseo(paseo);
-    await ready;
-    return engine.manageWorker(input);
-  });
-
   server.handle(upsertNativeScheduleRpc, async (input, { paseo }) => {
     engine.attachPaseo(paseo);
     await ready;
@@ -208,17 +203,17 @@ export default function contribute(server: PluginServerContext) {
     return engine.deleteMemoryFact(id);
   });
 
+  server.handle(updateMemoryFactRpc, async (input, { paseo }) => {
+    engine.attachPaseo(paseo);
+    await ready;
+    return engine.updateMemoryFact(input);
+  });
+
   server.handle(setGlobalPauseRpc, async ({ paused }, { paseo }) => {
     engine.attachPaseo(paseo);
     await ready;
     const next = await engine.setGlobalPaused(paused);
     return { paused: next };
-  });
-
-  server.handle(tidySessionsRpc, async (input, { paseo }) => {
-    engine.attachPaseo(paseo);
-    await ready;
-    return engine.tidySessions(input);
   });
 
   server.handle(updateEventSensorRpc, async (input, { paseo }) => {
@@ -244,6 +239,18 @@ export default function contribute(server: PluginServerContext) {
     engine.attachPaseo(paseo);
     await ready;
     return engine.testChannelBridge();
+  });
+
+  server.handle(getVoiceAlertStatusRpc, async (_input, { paseo }) => {
+    engine.attachPaseo(paseo);
+    await ready;
+    return engine.getVoiceAlertStatus();
+  });
+
+  server.handle(testVoiceAlertRpc, async (input, { paseo }) => {
+    engine.attachPaseo(paseo);
+    await ready;
+    return engine.testVoiceAlert(input);
   });
 
   return async () => {

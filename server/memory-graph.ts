@@ -33,6 +33,7 @@ export interface MemorySearchOptions {
   activeContext?: ActiveThreadContext;
   knownProjectKeys?: readonly string[];
   includeInvalidated?: boolean;
+  includeArchived?: boolean;
 }
 
 export interface MemorySearchHit {
@@ -577,6 +578,7 @@ export function parseMemoryMarkdownToBootstrapItems(
       entities,
       ...(projectKey ? { projectKey } : {}),
       confidence: 0.85,
+      pinned: false,
       createdAt: nowIso,
       updatedAt: nowIso,
     });
@@ -634,13 +636,24 @@ export function searchMemoryGraph(
   const queryTokensList = tokenizeBilingual(cleanQuery);
   const queryTokens = new Set(queryTokensList);
 
-  const activeFacts = opts.includeInvalidated
-    ? graph.facts
-    : graph.facts.filter((f) => !f.invalidatedAt);
+  const activeFacts = graph.facts.filter(
+    (f) =>
+      (opts.includeInvalidated || !f.invalidatedAt) &&
+      (opts.includeArchived || !f.archivedAt),
+  );
+
+  const sortPinnedThenRecent = (a: MemoryFact, b: MemoryFact): number => {
+    const aArchived = a.archivedAt ? 1 : 0;
+    const bArchived = b.archivedAt ? 1 : 0;
+    if (aArchived !== bArchived) return aArchived - bArchived;
+    const pinDiff = (b.pinned ? 1 : 0) - (a.pinned ? 1 : 0);
+    if (pinDiff !== 0) return pinDiff;
+    return Date.parse(b.updatedAt) - Date.parse(a.updatedAt);
+  };
 
   if (!cleanQuery) {
     const sorted = [...activeFacts]
-      .sort((a, b) => Date.parse(b.updatedAt) - Date.parse(a.updatedAt))
+      .sort(sortPinnedThenRecent)
       .slice(0, limit);
     const elapsedMs = startNs
       ? Number(process.hrtime.bigint() - startNs) / 1e6
@@ -935,7 +948,42 @@ export function searchMemoryGraph(
     scored.sort((a, b) => b.score - a.score);
   }
 
-  const topHits = scored.slice(0, limit);
+  // M22 (T-085): Guarantee active pinned facts at the front of recall results without blowing up `limit`
+  // or polluting `strongHits` / `hasStrongDomainMatch` for unrelated queries.
+  const pinnedActiveFacts = activeFacts
+    .filter((f) => Boolean(f.pinned) && !f.archivedAt && !f.invalidatedAt)
+    .sort((a, b) => Date.parse(b.updatedAt) - Date.parse(a.updatedAt));
+
+  let topHits: MemorySearchHit[];
+  if (pinnedActiveFacts.length > 0) {
+    const scoredById = new Map(scored.map((h) => [h.fact.id, h]));
+    const pinnedHits: MemorySearchHit[] = [];
+    const pinnedIds = new Set<string>();
+    for (const pf of pinnedActiveFacts) {
+      if (pinnedHits.length >= limit) break;
+      pinnedIds.add(pf.id);
+      const existing = scoredById.get(pf.id);
+      if (existing) {
+        pinnedHits.push(existing);
+      } else {
+        const recencyScore = computeRecencyScore(pf.updatedAt, nowMs);
+        pinnedHits.push({
+          fact: pf,
+          score: recencyScore * 0.1,
+          bm25Score: 0,
+          entityScore: 0,
+          recencyScore,
+          activeContextScore: 0,
+          viaGraphHop: false,
+        });
+      }
+    }
+    const remainingSlots = Math.max(0, limit - pinnedHits.length);
+    const nonPinnedHits = scored.filter((h) => !pinnedIds.has(h.fact.id)).slice(0, remainingSlots);
+    topHits = [...pinnedHits, ...nonPinnedHits];
+  } else {
+    topHits = scored.slice(0, limit);
+  }
 
   // T-049: Strict confidence threshold before inferring projectKeys or polluting matchedEntities.
   // Weak generic-word BM25 hits (e.g. "链接/方式/电脑") must NEVER produce inferredProjectKeys or matchedEntities.
@@ -1458,7 +1506,7 @@ export function applyMemoryReconciliationInPlace(
       }
       const norm = cleanFact.toLowerCase();
       const duplicate = graph.facts.find(
-        (f) => !f.invalidatedAt && f.fact.trim().toLowerCase() === norm,
+        (f) => !f.invalidatedAt && !f.archivedAt && f.fact.trim().toLowerCase() === norm,
       );
       if (duplicate) {
         duplicate.updatedAt = nowIso;
@@ -1475,6 +1523,7 @@ export function applyMemoryReconciliationInPlace(
           entities: op.entities ?? extractInlineEntitiesFromLine(cleanFact),
           ...(op.projectKey ? { projectKey: op.projectKey } : {}),
           confidence: op.confidence ?? 0.85,
+          pinned: false,
           ...(opts?.sourceMessageId ? { sourceMessageId: opts.sourceMessageId } : {}),
           createdAt: nowIso,
           updatedAt: nowIso,
@@ -1507,6 +1556,7 @@ export function applyMemoryReconciliationInPlace(
           entities: op.entities ?? extractInlineEntitiesFromLine(cleanFact),
           ...(op.projectKey ? { projectKey: op.projectKey } : {}),
           confidence: op.confidence ?? 0.85,
+          pinned: false,
           ...(opts?.sourceMessageId ? { sourceMessageId: opts.sourceMessageId } : {}),
           createdAt: nowIso,
           updatedAt: nowIso,
@@ -1535,6 +1585,7 @@ export function applyMemoryReconciliationInPlace(
             ? { projectKey: op.projectKey ?? target?.projectKey }
             : {}),
           confidence: op.confidence ?? 0.9,
+          pinned: Boolean(target?.pinned),
           ...(opts?.sourceMessageId ? { sourceMessageId: opts.sourceMessageId } : {}),
           createdAt: nowIso,
           updatedAt: nowIso,
@@ -1591,7 +1642,8 @@ export class MemoryGraphStore {
         if (res.success) {
           const cleanPk = sanitizeProjectKey(res.data.projectKey);
           const { projectKey: _oldPk, ...rest } = res.data;
-          validFacts.push(cleanPk ? { ...rest, projectKey: cleanPk } : rest);
+          const normalized = { ...rest, pinned: Boolean(rest.pinned) };
+          validFacts.push(cleanPk ? { ...normalized, projectKey: cleanPk } : normalized);
         }
       }
       const validEdges: MemoryEdge[] = [];
@@ -1717,15 +1769,21 @@ export class MemoryGraphStore {
   async listFacts(opts?: {
     query?: string;
     limit?: number;
+    includeArchived?: boolean;
     nowMs?: number;
   }): Promise<{
     facts: MemoryFact[];
     edges: MemoryEdge[];
     activeContext?: ActiveThreadContext;
+    archivedCount: number;
   }> {
     await this.load();
     const nowMs = opts?.nowMs ?? Date.now();
     const limit = Math.max(1, Math.min(200, opts?.limit ?? 50));
+    const includeArchived = Boolean(opts?.includeArchived);
+    const archivedCount = this.graph.facts.filter(
+      (f) => !f.invalidatedAt && Boolean(f.archivedAt),
+    ).length;
     const freshActive = isActiveThreadContextFresh(this.graph.activeContext, nowMs)
       ? this.graph.activeContext
       : undefined;
@@ -1735,24 +1793,109 @@ export class MemoryGraphStore {
         limit,
         nowMs,
         activeContext: freshActive,
+        includeArchived,
       });
       return {
         facts: res.facts,
         edges: res.edges,
+        archivedCount,
         ...(freshActive ? { activeContext: freshActive } : {}),
       };
     }
 
-    const activeFacts = this.graph.facts
-      .filter((f) => !f.invalidatedAt)
-      .sort((a, b) => Date.parse(b.updatedAt) - Date.parse(a.updatedAt))
+    const facts = this.graph.facts
+      .filter((f) => !f.invalidatedAt && (includeArchived || !f.archivedAt))
+      .sort((a, b) => {
+        const aArch = a.archivedAt ? 1 : 0;
+        const bArch = b.archivedAt ? 1 : 0;
+        if (aArch !== bArch) return aArch - bArch;
+        const pinDiff = (b.pinned ? 1 : 0) - (a.pinned ? 1 : 0);
+        if (pinDiff !== 0) return pinDiff;
+        return Date.parse(b.updatedAt) - Date.parse(a.updatedAt);
+      })
       .slice(0, limit);
 
     return {
-      facts: activeFacts,
+      facts,
       edges: this.graph.edges.slice(0, 100),
+      archivedCount,
       ...(freshActive ? { activeContext: freshActive } : {}),
     };
+  }
+
+  async updateFact(input: {
+    id: string;
+    content?: string;
+    category?: MemoryFactCategory;
+    pinned?: boolean;
+    archived?: boolean;
+    nowIso?: string;
+  }): Promise<{
+    ok: boolean;
+    fact?: MemoryFact;
+    total: number;
+    archivedCount: number;
+  }> {
+    const cleanId = (input.id ?? "").trim();
+    const nowIso = input.nowIso ?? new Date().toISOString();
+    return this.mutate((draft) => {
+      const countStats = () => {
+        let total = 0;
+        let archivedCount = 0;
+        for (const f of draft.facts) {
+          if (f.invalidatedAt) continue;
+          if (f.archivedAt) archivedCount += 1;
+          else total += 1;
+        }
+        return { total, archivedCount };
+      };
+
+      if (!cleanId) {
+        return { ok: false, ...countStats() };
+      }
+
+      const target = draft.facts.find((f) => f.id === cleanId && !f.invalidatedAt);
+      if (!target) {
+        return { ok: false, ...countStats() };
+      }
+
+      if (input.content !== undefined) {
+        const cleanContent = input.content.trim().slice(0, 500);
+        if (!cleanContent) {
+          return { ok: false, ...countStats() };
+        }
+        target.fact = cleanContent;
+        target.entities = extractInlineEntitiesFromLine(cleanContent);
+        const pathMatch = FILESYSTEM_PROJECT_PATH_RE.exec(cleanContent);
+        if (pathMatch) {
+          const cleanBase = sanitizeProjectKey(path.basename(pathMatch[1].replace(/\/+$/, "")));
+          if (cleanBase) target.projectKey = cleanBase;
+        }
+      }
+
+      if (input.category !== undefined) {
+        target.category = input.category;
+      }
+
+      if (input.pinned !== undefined) {
+        target.pinned = Boolean(input.pinned);
+      }
+
+      if (input.archived !== undefined) {
+        if (input.archived) {
+          target.archivedAt = nowIso;
+        } else {
+          delete target.archivedAt;
+        }
+      }
+
+      target.updatedAt = nowIso;
+      return {
+        ok: true,
+        fact: { ...target },
+        ...countStats(),
+      };
+    });
   }
 
   async deleteFact(id: string): Promise<boolean> {

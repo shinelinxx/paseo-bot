@@ -14,21 +14,12 @@ import {
   type ManagementDrawerSection,
 } from "./client/store";
 import {
-  BotAlertTimelineCard,
-  BotApprovalTimelineCard,
-} from "./client/TimelineCards";
-import {
-  BOT_ALERT_TIMELINE_KIND,
-  BOT_APPROVAL_TIMELINE_KIND,
-  botAlertTimelineSchema,
-  botApprovalTimelineSchema,
   getBotSnapshotRpc,
   SCREEN_ID,
   SETTINGS_SCREEN_ID,
   SIDEBAR_ITEM_ID,
   sendChatMessageRpc,
   setGlobalPauseRpc,
-  tidySessionsRpc,
   watchBotStateSubscription,
   watchBotSummarySubscription,
 } from "./shared/contracts";
@@ -46,17 +37,8 @@ function resolveDrawerArg(rawArg: string): ManagementDrawerSection | "chat" | nu
   ) {
     return "rules";
   }
-  if (clean === "approvals" || clean === "approval" || clean === "confirm") {
-    return "approvals";
-  }
   if (clean === "memory" || clean === "mem") {
     return "memory";
-  }
-  if (clean === "workers" || clean === "tasks" || clean === "subtasks") {
-    return "workers";
-  }
-  if (clean === "routing" || clean === "status" || clean === "models") {
-    return "routing";
   }
   return null;
 }
@@ -135,44 +117,14 @@ export default function contribute(client: PluginClientContext) {
       Component: BotSettingsScreen,
     }),
 
-    client.addTimelineRenderer({
-      kind: BOT_ALERT_TIMELINE_KIND,
-      version: 1,
-      schema: botAlertTimelineSchema,
-      Component: BotAlertTimelineCard,
-    }),
-
-    client.addTimelineRenderer({
-      kind: BOT_APPROVAL_TIMELINE_KIND,
-      version: 1,
-      schema: botApprovalTimelineSchema,
-      Component: BotApprovalTimelineCard,
-    }),
-
-    client.addSlashCommand({
-      name: "wish",
-      context: "workspace",
-      description: messages.message("slashWishDesc"),
-      argumentHint: messages.message("slashWishHint"),
-      async onSubmit({ args, workspace, rpc, openScreen }) {
-        const text = args.trim();
-        setRequestedDrawerSection(null);
-        openScreen({ screenId: SCREEN_ID });
-        if (!text) return;
-        await rpc(sendChatMessageRpc, {
-          text,
-          cwd: workspace.directory,
-        });
-      },
-    }),
-
     client.addSlashCommand({
       name: "bot",
       context: "workspace",
       description: messages.message("slashBotDesc"),
       argumentHint: messages.message("slashBotHint"),
-      onSubmit({ args, openScreen }) {
-        const target = resolveDrawerArg(args);
+      async onSubmit({ args, workspace, rpc, openScreen }) {
+        const raw = args.trim();
+        const target = resolveDrawerArg(raw);
         if (target && target !== "chat") {
           setRequestedDrawerSection(target);
           openScreen({ screenId: SCREEN_ID, params: { drawer: target } });
@@ -180,33 +132,11 @@ export default function contribute(client: PluginClientContext) {
         }
         setRequestedDrawerSection(null);
         openScreen({ screenId: SCREEN_ID });
-      },
-    }),
-
-    client.addSlashCommand({
-      name: "tidy",
-      context: "workspace",
-      description: messages.message("slashTidyDesc"),
-      argumentHint: messages.message("slashTidyHint"),
-      async onSubmit({ args, rpc, openScreen }) {
-        const arg = args.trim().toLowerCase();
-        const mode = arg === "apply" || arg === "now" ? "apply" : "preview";
-        await rpc(tidySessionsRpc, { mode });
-        setRequestedDrawerSection(null);
-        openScreen({ screenId: SCREEN_ID });
-      },
-    }),
-
-    client.addCommandCenterItem({
-      id: "paseo-bot-tidy",
-      title: messages.message("cmdTidySessions"),
-      icon: "Layers",
-      keywords: ["tidy", "rename", "merge", "archive", "整理", "重命名", "合并", "归档", "会话"],
-      context: "global",
-      async onSelect({ rpc, openScreen }) {
-        await rpc(tidySessionsRpc, { mode: "preview" });
-        setRequestedDrawerSection(null);
-        openScreen({ screenId: SCREEN_ID });
+        if (target === "chat") return;
+        await rpc(sendChatMessageRpc, {
+          text: raw,
+          cwd: workspace.directory,
+        });
       },
     }),
 

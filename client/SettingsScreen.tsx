@@ -19,8 +19,10 @@ import {
 import { useCallback, useEffect, useRef, useState } from "react";
 import { Pressable, StyleSheet, Text, TextInput, View } from "react-native";
 import {
+  getVoiceAlertStatusRpc,
   listModelsRpc,
   testChannelBridgeRpc,
+  testVoiceAlertRpc,
   updateButlerProfileRpc,
   type CatalogProvider,
 } from "../shared/contracts";
@@ -40,6 +42,8 @@ const styles = StyleSheet.create({
   bridgeTokenInput: { width: "100%", borderWidth: 1, borderRadius: 8, padding: 8 },
   bridgeTokenActions: { flexDirection: "row", flexWrap: "wrap", gap: 4 },
   bridgeTokenAction: { paddingVertical: 8, paddingHorizontal: 6 },
+  voiceAlertDiagnostic: { paddingHorizontal: 14, paddingBottom: 10 },
+  voiceAlertDiagnosticText: { fontSize: 12, lineHeight: 17 },
 });
 
 type ModelSettingKey =
@@ -58,6 +62,13 @@ type BridgeField =
   | "channelBridgeQuietHoursStart"
   | "channelBridgeQuietHoursEnd";
 type BridgeDraft = Partial<Pick<BotSettings, BridgeField>>;
+type VoiceAlertField =
+  | "voiceAlertEnabled"
+  | "voiceAlertBaseUrl"
+  | "voiceAlertToken"
+  | "voiceAlertApprovalEscalateMin"
+  | "voiceAlertAutoOnCriticalError";
+type VoiceAlertDraft = Partial<Pick<BotSettings, VoiceAlertField>>;
 type ReadySettings = Extract<SettingsState<typeof paseoBotSettings.schema>, { status: "ready" }>;
 
 const CLOCK_TIME = /^(?:[01]\d|2[0-3]):[0-5]\d$/;
@@ -319,6 +330,281 @@ function ChannelBridgeSettings({ settings, theme }: {
   );
 }
 
+function VoiceAlertSettings({ settings, theme }: {
+  settings: ReadySettings;
+  theme: PluginSurfaceProps["theme"];
+}) {
+  const { t } = useTranslation(messages);
+  const toast = useToast();
+  const getVoiceAlertStatus = useRpc(getVoiceAlertStatusRpc);
+  const testVoiceAlert = useRpc(testVoiceAlertRpc);
+  const [patch, setPatch] = useState<VoiceAlertDraft>({});
+  const [escalateMinInput, setEscalateMinInput] = useState<string | null>(null);
+  const [pending, setPending] = useState<"save" | "status" | "dry_run" | null>(null);
+  const [diagnostic, setDiagnostic] = useState<{
+    tone: "muted" | "success" | "danger";
+    text: string;
+  } | null>(null);
+  const actionInFlight = useRef(false);
+
+  const current = { ...settings.values, ...patch };
+  const escalateMinText =
+    escalateMinInput ?? String(current.voiceAlertApprovalEscalateMin);
+  const dirty =
+    Object.keys(patch).length > 0 ||
+    (escalateMinInput !== null &&
+      escalateMinInput.trim() !== String(settings.values.voiceAlertApprovalEscalateMin));
+  const busy = settings.saving || pending !== null;
+  const savedBaseUrl = settings.values.voiceAlertBaseUrl.trim();
+  const savedToken = settings.values.voiceAlertToken.trim();
+  const savedEnabled = settings.values.voiceAlertEnabled;
+
+  const update = <Key extends VoiceAlertField>(key: Key, value: BotSettings[Key]) => {
+    setPatch((previous) => {
+      if (value === settings.values[key]) {
+        const next = { ...previous };
+        delete next[key];
+        return next;
+      }
+      return { ...previous, [key]: value };
+    });
+  };
+
+  const save = async () => {
+    if (busy || !dirty || actionInFlight.current) return;
+    const baseUrl = current.voiceAlertBaseUrl.trim().replace(/\/+$/, "");
+    if (baseUrl) {
+      try {
+        const parsed = new URL(baseUrl);
+        if (!parsed.hostname || !["http:", "https:"].includes(parsed.protocol)) {
+          throw new Error();
+        }
+      } catch {
+        toast.error(t("voiceAlertInvalidUrl"));
+        return;
+      }
+    }
+
+    const rawMin = escalateMinText.trim();
+    if (!/^\d+$/.test(rawMin)) {
+      toast.error(t("voiceAlertInvalidMinutes"));
+      return;
+    }
+    const parsedMin = Number.parseInt(rawMin, 10);
+    if (!Number.isFinite(parsedMin) || parsedMin < 0 || parsedMin > 60) {
+      toast.error(t("voiceAlertInvalidMinutes"));
+      return;
+    }
+
+    actionInFlight.current = true;
+    setPending("save");
+    try {
+      const saved = await settings.save(
+        {
+          ...current,
+          voiceAlertBaseUrl: baseUrl,
+          voiceAlertToken: current.voiceAlertToken.trim(),
+          voiceAlertApprovalEscalateMin: parsedMin,
+        },
+        settings.revision,
+      );
+      if (!saved) {
+        toast.error(t("voiceAlertSaveFailed"));
+        return;
+      }
+      setPatch({});
+      setEscalateMinInput(null);
+      toast.show(t("voiceAlertSaved"), { variant: "success" });
+    } catch {
+      toast.error(t("voiceAlertSaveFailed"));
+    } finally {
+      actionInFlight.current = false;
+      setPending(null);
+    }
+  };
+
+  const checkStatus = async () => {
+    if (busy || dirty || !savedBaseUrl || !savedToken || actionInFlight.current) return;
+    actionInFlight.current = true;
+    setPending("status");
+    try {
+      const res = await getVoiceAlertStatus({});
+      if (res.ok && res.configured) {
+        const phones = res.allowedPhonesMasked?.length
+          ? res.allowedPhonesMasked.join(", ")
+          : t("voiceAlertStatusNoPhones");
+        const summary = t("voiceAlertStatusSummary", {
+          used: res.dailyUsed ?? 0,
+          max: res.dailyMax ?? 0,
+          muted: t(res.muted ? "voiceAlertStatusMutedOn" : "voiceAlertStatusMutedOff"),
+          phones,
+        });
+        setDiagnostic({ tone: "success", text: summary });
+      } else {
+        const msg =
+          res.statusCode === 503
+            ? t("voiceAlertStatusNotConfigured")
+            : res.statusCode === 401
+              ? t("voiceAlertStatusAuthError")
+              : res.statusCode !== undefined
+                ? t("voiceAlertStatusHttpError", { status: res.statusCode })
+                : res.error || t("voiceAlertStatusUnreachable");
+        setDiagnostic({ tone: "danger", text: msg });
+        toast.error(msg);
+      }
+    } catch {
+      const msg = t("voiceAlertStatusUnreachable");
+      setDiagnostic({ tone: "danger", text: msg });
+      toast.error(msg);
+    } finally {
+      actionInFlight.current = false;
+      setPending(null);
+    }
+  };
+
+  const runDryRun = async () => {
+    if (
+      busy ||
+      dirty ||
+      !savedEnabled ||
+      !savedBaseUrl ||
+      !savedToken ||
+      actionInFlight.current
+    ) {
+      return;
+    }
+    actionInFlight.current = true;
+    setPending("dry_run");
+    try {
+      const res = await testVoiceAlert({ dryRun: true });
+      if (res.ok && (res.status === "dry_run" || res.status === "sent")) {
+        const msg = t("voiceAlertDryRunSuccess", {
+          phone: res.phoneMasked || t("voiceAlertStatusNoPhones"),
+          ms: res.latencyMs ?? 0,
+        });
+        setDiagnostic({ tone: "success", text: msg });
+        toast.show(msg, { variant: "success" });
+      } else if (res.status === "suppressed") {
+        const msg = t("voiceAlertDryRunSuppressed", {
+          reason: res.reason || "suppressed",
+        });
+        setDiagnostic({ tone: "muted", text: msg });
+        toast.show(msg, { variant: "warning" });
+      } else {
+        const msg =
+          res.statusCode === 503
+            ? t("voiceAlertDryRun503")
+            : res.statusCode === 401
+              ? t("voiceAlertDryRun401")
+              : res.statusCode === 429
+                ? t("voiceAlertDryRun429")
+                : res.statusCode === 502
+                  ? t("voiceAlertDryRun502")
+                  : res.error || t("voiceAlertDryRunFailed");
+        setDiagnostic({ tone: "danger", text: msg });
+        toast.error(msg);
+      }
+    } catch {
+      const msg = t("voiceAlertDryRunFailed");
+      setDiagnostic({ tone: "danger", text: msg });
+      toast.error(msg);
+    } finally {
+      actionInFlight.current = false;
+      setPending(null);
+    }
+  };
+
+  return (
+    <SettingsSection title={t("voiceAlertTitle")}>
+      <SettingsCard>
+        <SettingsSwitch
+          label={t("voiceAlertEnabled")}
+          hint={t("voiceAlertEnabledHint")}
+          value={current.voiceAlertEnabled}
+          disabled={busy}
+          onValueChange={(value) => update("voiceAlertEnabled", value)}
+        />
+        <SettingsInput
+          label={t("voiceAlertBaseUrl")}
+          hint={t("voiceAlertBaseUrlHint")}
+          initialValue={current.voiceAlertBaseUrl}
+          placeholder="http://127.0.0.1:18000"
+          disabled={busy}
+          onChangeText={(value) => update("voiceAlertBaseUrl", value)}
+        />
+        <BridgeTokenField
+          label={t("voiceAlertToken")}
+          hint={t("voiceAlertTokenHint")}
+          value={current.voiceAlertToken}
+          onChange={(value) => update("voiceAlertToken", value)}
+          disabled={busy}
+          theme={theme}
+          t={t}
+        />
+        <SettingsInput
+          label={t("voiceAlertEscalateMin")}
+          hint={t("voiceAlertEscalateMinHint")}
+          initialValue={escalateMinText}
+          placeholder="5"
+          disabled={busy}
+          onChangeText={(value) => setEscalateMinInput(value)}
+        />
+        <SettingsSwitch
+          label={t("voiceAlertAutoCritical")}
+          hint={t("voiceAlertAutoCriticalHint")}
+          value={current.voiceAlertAutoOnCriticalError}
+          disabled={busy}
+          onValueChange={(value) => update("voiceAlertAutoOnCriticalError", value)}
+        />
+        <SettingsAction
+          label={t("voiceAlertSave")}
+          actionLabel={t(pending === "save" ? "voiceAlertSaving" : "voiceAlertSaveAction")}
+          disabled={busy || !dirty}
+          onPress={() => void save()}
+        />
+        <SettingsAction
+          label={t("voiceAlertStatusLabel")}
+          hint={t("voiceAlertStatusHint")}
+          actionLabel={t(
+            pending === "status" ? "voiceAlertStatusLoading" : "voiceAlertStatusAction",
+          )}
+          disabled={busy || dirty || !savedBaseUrl || !savedToken}
+          onPress={() => void checkStatus()}
+        />
+        <SettingsAction
+          label={t("voiceAlertDryRunLabel")}
+          hint={t("voiceAlertDryRunHint")}
+          actionLabel={t(
+            pending === "dry_run" ? "voiceAlertDryRunRunning" : "voiceAlertDryRunAction",
+          )}
+          disabled={busy || dirty || !savedEnabled || !savedBaseUrl || !savedToken}
+          onPress={() => void runDryRun()}
+        />
+        {diagnostic ? (
+          <View style={styles.voiceAlertDiagnostic}>
+            <Text
+              selectable
+              style={[
+                styles.voiceAlertDiagnosticText,
+                {
+                  color:
+                    diagnostic.tone === "success"
+                      ? theme.colors.statusSuccess
+                      : diagnostic.tone === "danger"
+                        ? theme.colors.statusDanger
+                        : theme.colors.foregroundMuted,
+                },
+              ]}
+            >
+              {diagnostic.text}
+            </Text>
+          </View>
+        ) : null}
+      </SettingsCard>
+    </SettingsSection>
+  );
+}
+
 export function BotSettingsScreen({ theme }: PluginSurfaceProps) {
   const { t } = useTranslation(messages);
   const settings = useSettings(paseoBotSettings);
@@ -536,45 +822,6 @@ export function BotSettingsScreen({ theme }: PluginSurfaceProps) {
         </SettingsCard>
       </SettingsSection>
 
-      <SettingsSection title="会话与工作区整理">
-        <SettingsCard>
-          <SettingsSwitch
-            label="首轮对话完成后自动规范重命名"
-            hint="自动将口语化长标题改写为「[分类] 简洁结论」，同步更新单会话本地工作区标题。"
-            value={current.autoRenameOnFirstTurn}
-            onValueChange={(v) => void patchImmediate({ autoRenameOnFirstTurn: v })}
-          />
-          <SettingsSwitch
-            label="新建相似会话时提示历史同主题对话"
-            hint="当在同一目录新起高度重合的话题时，在时间线顶部提示可续接的原会话。"
-            value={current.duplicateSessionHintOnCreate}
-            onValueChange={(v) =>
-              void patchImmediate({ duplicateSessionHintOnCreate: v })
-            }
-          />
-          <SettingsSwitch
-            label="合并会话时沉淀摘要至知识库 00-Inbox"
-            hint="合并归档多段同主题会话时，同时输出一份 Markdown 摘要笔记供 Obsidian 检索。"
-            value={current.tidyWriteObsidianDigest}
-            onValueChange={(v) => void patchImmediate({ tidyWriteObsidianDigest: v })}
-          />
-          <SettingsInput
-            label="未置顶闲置会话归档阈值（小时）"
-            hint="扫描整理时，闲置超过该时长的普通单次会话将列入待归档清单（1 - 720）。"
-            initialValue={String(current.tidyIdleArchiveHours)}
-            onChangeText={(txt) => {
-              const parsed = Number.parseInt(txt, 10);
-              if (Number.isFinite(parsed) && parsed >= 1 && parsed <= 720) {
-                setDraft((prev) => ({
-                  ...(prev ?? settings.values),
-                  tidyIdleArchiveHours: parsed,
-                }));
-              }
-            }}
-          />
-        </SettingsCard>
-      </SettingsSection>
-
       <SettingsSection title="目录与本地 Webhook">
         <SettingsCard>
           <SettingsInput
@@ -633,6 +880,7 @@ export function BotSettingsScreen({ theme }: PluginSurfaceProps) {
       </SettingsSection>
 
       <ChannelBridgeSettings settings={settings} theme={theme} />
+      <VoiceAlertSettings settings={settings} theme={theme} />
 
       {activePicker ? (
         <ModelPickerModal

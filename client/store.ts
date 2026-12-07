@@ -25,12 +25,7 @@ export interface DraftImageAttachment {
   sizeBytes?: number;
 }
 
-export type ManagementDrawerSection =
-  | "rules"
-  | "approvals"
-  | "memory"
-  | "workers"
-  | "routing";
+export type ManagementDrawerSection = "rules" | "memory";
 
 const DEFAULT_ROUTING_TELEMETRY: RoutingTelemetry = {
   l0Hits: 0,
@@ -833,18 +828,6 @@ export function applyEventSensorsSnapshot(sensors: EventSensorState[]): void {
   emitBotStore();
 }
 
-export function optimisticRemoveWorker(opts: {
-  workerId?: string;
-  clearFinished?: boolean;
-}): void {
-  const prev = currentSnapshot;
-  const nextWorkers = opts.clearFinished
-    ? prev.workers.filter((w) => w.status === "running" || w.status === "permission")
-    : prev.workers.filter((w) => w.id !== opts.workerId);
-  currentSnapshot = recomputeDerivedSnapshot({ ...prev, workers: nextWorkers });
-  emitBotStore();
-}
-
 export function optimisticResolveApproval(
   id: string,
   decision: "approved" | "rejected",
@@ -1111,12 +1094,14 @@ export function useWishDraftImages(): DraftImageAttachment[] {
 export interface MemoryFactsCache {
   facts: MemoryFact[];
   edges: MemoryEdge[];
+  archivedCount: number;
   loaded: boolean;
 }
 
 const EMPTY_MEMORY_FACTS_CACHE: MemoryFactsCache = {
   facts: [],
   edges: [],
+  archivedCount: 0,
   loaded: false,
 };
 
@@ -1129,6 +1114,15 @@ function emitMemoryFacts(): void {
   }
 }
 
+function sortActiveMemoryFacts(facts: readonly MemoryFact[]): MemoryFact[] {
+  return [...facts].sort((a, b) => {
+    const aPinned = a.pinned ? 1 : 0;
+    const bPinned = b.pinned ? 1 : 0;
+    if (aPinned !== bPinned) return bPinned - aPinned;
+    return b.updatedAt.localeCompare(a.updatedAt);
+  });
+}
+
 export function getMemoryFactsCache(): MemoryFactsCache {
   return memoryFactsCache;
 }
@@ -1136,17 +1130,61 @@ export function getMemoryFactsCache(): MemoryFactsCache {
 export function setMemoryFactsCache(
   facts: MemoryFact[],
   edges: MemoryEdge[],
+  archivedCount?: number,
 ): void {
   memoryFactsCache = {
-    facts: reconcileById(memoryFactsCache.facts, facts),
+    facts: reconcileById(memoryFactsCache.facts, sortActiveMemoryFacts(facts)),
     edges: reconcileById(memoryFactsCache.edges, edges),
+    archivedCount:
+      typeof archivedCount === "number"
+        ? Math.max(0, archivedCount)
+        : memoryFactsCache.archivedCount,
     loaded: true,
   };
   emitMemoryFacts();
 }
 
-export function removeMemoryFactFromCache(id: string): void {
+export function upsertMemoryFactInCache(
+  fact: MemoryFact,
+  archivedCount?: number,
+): void {
+  const nextArchivedCount =
+    typeof archivedCount === "number"
+      ? Math.max(0, archivedCount)
+      : memoryFactsCache.archivedCount;
+  if (!memoryFactsCache.loaded) {
+    memoryFactsCache = {
+      ...memoryFactsCache,
+      archivedCount: nextArchivedCount,
+    };
+    emitMemoryFacts();
+    return;
+  }
+  const filtered = memoryFactsCache.facts.filter((f) => f.id !== fact.id);
+  const nextFacts = fact.archivedAt
+    ? filtered
+    : sortActiveMemoryFacts([fact, ...filtered]);
+  memoryFactsCache = {
+    ...memoryFactsCache,
+    facts: nextFacts,
+    archivedCount: nextArchivedCount,
+  };
+  emitMemoryFacts();
+}
+
+export function removeMemoryFactFromCache(
+  id: string,
+  opts?: { fromArchived?: boolean },
+): void {
   if (!memoryFactsCache.loaded) return;
+  if (opts?.fromArchived) {
+    memoryFactsCache = {
+      ...memoryFactsCache,
+      archivedCount: Math.max(0, memoryFactsCache.archivedCount - 1),
+    };
+    emitMemoryFacts();
+    return;
+  }
   const nextFacts = memoryFactsCache.facts.filter((f) => f.id !== id);
   if (nextFacts.length === memoryFactsCache.facts.length) return;
   memoryFactsCache = {

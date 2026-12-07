@@ -13,18 +13,13 @@ import {
 } from "react-native";
 import {
   setGlobalPauseRpc,
-  type CatalogProvider,
   type NativeScheduleItem,
   type TriggerSpec,
 } from "../shared/contracts";
 import type { TranslateFn } from "./ConsoleModals";
-import { ApprovalsDrawerSection } from "./drawer/ApprovalsSection";
 import { MemoryDrawerSection } from "./drawer/MemorySection";
-import { RoutingDrawerSection } from "./drawer/RoutingSection";
 import { RulesDrawerSection } from "./drawer/RulesSection";
 import { drawerStyles, type PluginTheme } from "./drawer/shared";
-import { WorkersDrawerSection } from "./drawer/WorkersSection";
-import type { RelativeTimeLabels } from "./helpers";
 import {
   optimisticSetGlobalPaused,
   useBotSelector,
@@ -123,14 +118,11 @@ export interface ManagementDrawerProps {
   onClose: () => void;
   theme: PluginTheme;
   compact: boolean;
-  modelProviders: readonly CatalogProvider[];
-  timeLabels: RelativeTimeLabels;
   t: TranslateFn;
   onOpenNewMission: () => void;
   onOpenEditMission: (trg: TriggerSpec) => void;
   onOpenEditSchedule: (sched: NativeScheduleItem) => void;
   onOpenMemoryModal: () => void;
-  onOpenModelPicker: () => void;
   onOpenAgent: (agentId: string) => void;
 }
 
@@ -141,14 +133,11 @@ export const ManagementDrawer = memo(function ManagementDrawer({
   onClose,
   theme,
   compact,
-  modelProviders,
-  timeLabels,
   t,
   onOpenNewMission,
   onOpenEditMission,
   onOpenEditSchedule,
   onOpenMemoryModal,
-  onOpenModelPicker,
   onOpenAgent,
 }: ManagementDrawerProps) {
   const setGlobalPause = useRpc(setGlobalPauseRpc);
@@ -207,8 +196,6 @@ export const ManagementDrawer = memo(function ManagementDrawer({
       hourlyWakesUsed: s.hourlyWakesUsed,
       hourlyWakeLimit: s.hourlyWakeLimit,
       totalSilentChecks: s.totalSilentChecks ?? 0,
-      pendingApprovalCount: s.pendingApprovalCount,
-      runningWorkerCount: s.runningWorkerCount,
       activeRulesCount,
     };
   });
@@ -231,7 +218,6 @@ export const ManagementDrawer = memo(function ManagementDrawer({
     label: string;
     icon: string;
     badge?: number;
-    warning?: boolean;
   }> = [
     {
       id: "rules",
@@ -239,21 +225,7 @@ export const ManagementDrawer = memo(function ManagementDrawer({
       icon: "CalendarClock",
       badge: headerSlice.activeRulesCount || undefined,
     },
-    {
-      id: "approvals",
-      label: t("drawerTabApprovals"),
-      icon: "ShieldAlert",
-      badge: headerSlice.pendingApprovalCount || undefined,
-      warning: headerSlice.pendingApprovalCount > 0,
-    },
     { id: "memory", label: t("drawerTabMemory"), icon: "BookOpen" },
-    {
-      id: "workers",
-      label: t("drawerTabWorkers"),
-      icon: "Layers",
-      badge: headerSlice.runningWorkerCount || undefined,
-    },
-    { id: "routing", label: t("drawerTabRouting"), icon: "Cpu" },
   ];
 
   return (
@@ -391,9 +363,7 @@ export const ManagementDrawer = memo(function ManagementDrawer({
                     color={
                       selected
                         ? theme.colors.accentForeground
-                        : sec.warning
-                          ? theme.colors.statusWarning
-                          : theme.colors.foregroundMuted
+                        : theme.colors.foregroundMuted
                     }
                   />
                   <Text
@@ -414,9 +384,7 @@ export const ManagementDrawer = memo(function ManagementDrawer({
                         {
                           backgroundColor: selected
                             ? theme.colors.surface0
-                            : sec.warning
-                              ? theme.colors.statusWarning
-                              : theme.colors.surface2,
+                            : theme.colors.surface2,
                         },
                       ]}
                     >
@@ -426,9 +394,7 @@ export const ManagementDrawer = memo(function ManagementDrawer({
                           fontWeight: "700",
                           color: selected
                             ? theme.colors.foreground
-                            : sec.warning
-                              ? theme.colors.surface0
-                              : theme.colors.foregroundMuted,
+                            : theme.colors.foregroundMuted,
                         }}
                       >
                         {sec.badge}
@@ -456,36 +422,11 @@ export const ManagementDrawer = memo(function ManagementDrawer({
               onOpenAgent={onOpenAgent}
             />
           ) : null}
-          {activeSection === "approvals" ? (
-            <ApprovalsDrawerSection
-              theme={theme}
-              timeLabels={timeLabels}
-              t={t}
-              onOpenAgent={onOpenAgent}
-            />
-          ) : null}
           {activeSection === "memory" ? (
             <MemoryDrawerSection
               theme={theme}
               t={t}
               onOpenMemoryModal={onOpenMemoryModal}
-            />
-          ) : null}
-          {activeSection === "workers" ? (
-            <WorkersDrawerSection
-              theme={theme}
-              timeLabels={timeLabels}
-              t={t}
-              onOpenAgent={onOpenAgent}
-              onCloseDrawer={onClose}
-            />
-          ) : null}
-          {activeSection === "routing" ? (
-            <RoutingDrawerSection
-              theme={theme}
-              modelProviders={modelProviders}
-              t={t}
-              onOpenModelPicker={onOpenModelPicker}
             />
           ) : null}
         </ScrollView>

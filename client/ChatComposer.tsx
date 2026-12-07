@@ -22,7 +22,6 @@ import {
 import {
   MAX_ATTACHED_IMAGES,
   sendChatMessageRpc,
-  tidySessionsRpc,
   type CatalogProvider,
 } from "../shared/contracts";
 import { resolveModelLabel, type TranslateFn } from "./ConsoleModals";
@@ -253,7 +252,6 @@ export const ChatComposer = memo(function ChatComposer({
 }: ChatComposerProps) {
   const toast = useToast();
   const sendChatMessage = useRpc(sendChatMessageRpc);
-  const tidySessions = useRpc(tidySessionsRpc);
 
   const draftText = useWishDraft();
   const draftImages = useWishDraftImages();
@@ -274,7 +272,6 @@ export const ChatComposer = memo(function ChatComposer({
   const [dragging, setDragging] = useState(false);
   const [isFocused, setIsFocused] = useState(false);
   const [inputHeight, setInputHeight] = useState(MIN_INPUT_HEIGHT);
-  const [tidying, setTidying] = useState(false);
   const capsuleRef = useRef<View>(null);
   const inputRef = useRef<NativeTextInput>(null);
   const prevRowWidthRef = useRef<number>(0);
@@ -404,27 +401,6 @@ export const ChatComposer = memo(function ChatComposer({
     ],
   );
 
-  const handleQuickTidy = useCallback(async () => {
-    if (tidying) return;
-    setMenuOpen(false);
-    setTidying(true);
-    toast.show(t("tidyRunningToast"), { variant: "info" });
-    try {
-      const res = await tidySessions({ mode: "preview" });
-      if (res.actionCount > 0) {
-        toast.show(t("tidyStagedToast", { count: res.actionCount }), {
-          variant: "success",
-        });
-      } else {
-        toast.show(t("tidyCleanToast"), { variant: "info" });
-      }
-    } catch (err) {
-      toast.error(err instanceof Error ? err.message : String(err));
-    } finally {
-      setTidying(false);
-    }
-  }, [t, tidySessions, tidying, toast]);
-
   const canSend = draftText.trim().length > 0 || draftImages.length > 0;
   const manualModelReadable = useMemo(
     () => (selectedProvider ? resolveModelLabel(selectedProvider, modelProviders) : ""),
@@ -492,26 +468,6 @@ export const ChatComposer = memo(function ChatComposer({
                 <Icon name="Sun" size={15} color={theme.colors.foreground} />
                 <Text style={[styles.menuItemTitle, { color: theme.colors.foreground }]}>
                   {t("quickPokeMorning")}
-                </Text>
-              </View>
-            </Pressable>
-
-            <Pressable
-              accessibilityRole="button"
-              disabled={tidying}
-              onPress={() => void handleQuickTidy()}
-              style={({ pressed }) => [
-                styles.menuItem,
-                {
-                  backgroundColor: pressed ? theme.colors.surface2 : "transparent",
-                  opacity: tidying ? 0.6 : 1,
-                },
-              ]}
-            >
-              <View style={styles.menuItemLeft}>
-                <Icon name="Layers" size={15} color={theme.colors.foreground} />
-                <Text style={[styles.menuItemTitle, { color: theme.colors.foreground }]}>
-                  {t("quickPokeTidy")}
                 </Text>
               </View>
             </Pressable>

@@ -584,60 +584,6 @@ export function registerBotAgentTools(
     },
   });
 
-  const tidySessionsTool = defineAgentTool({
-    name: "paseo_bot_tidy_sessions",
-    description:
-      "Scan active Paseo workspaces and sessions to normalize messy titles ([Category] Summary), merge duplicate same-topic threads (preserving context in the latest session + optional Obsidian digest), pin canonical directory hub workspaces, and archive stale/empty shells. Defaults to mode='preview' which stages an interactive Sentinel checklist card for user confirmation.",
-    input: z.object({
-      mode: z
-        .enum(["preview", "apply"])
-        .default("preview")
-        .describe("preview = stage interactive checklist in Paseo Bot Confirmations (recommended); apply = execute immediately"),
-      idleHours: z
-        .number()
-        .int()
-        .min(0)
-        .max(720)
-        .optional()
-        .describe("Archive unpinned idle sessions older than N hours (default from settings, 24h)"),
-      closedHours: z
-        .number()
-        .int()
-        .min(0)
-        .max(720)
-        .optional()
-        .describe("Archive exited/closed sessions older than N hours (default 8h)"),
-      ensurePinnedHubs: z
-        .boolean()
-        .optional()
-        .describe("Pin one canonical hub workspace for local directories that have >=3 fragmented workspaces"),
-    }),
-    async execute({ mode, idleHours, closedHours, ensurePinnedHubs }, { agent, paseo }) {
-      engine.attachPaseo(paseo);
-      const res = await engine.tidySessions({
-        mode,
-        idleHours,
-        closedHours,
-        ensurePinnedHubs,
-        callerAgentId: agent.background ? undefined : agent.id,
-      });
-      if (agent.background && mode === "preview" && res.approvalId) {
-        engine.recordScoutOutcome(agent.id, {
-          level: "approval_required",
-          title: "工作区与会话整理预览",
-          summary: res.summary,
-        });
-      }
-      return {
-        text: res.approvalId
-          ? `${res.summary}\n已生成待确认整理清单（Approval ID: ${res.approvalId}），用户可在 Paseo Bot「待确认」面板或卡片中勾选/微调后一键执行。`
-          : res.summary,
-        structuredContent: res,
-        isError: !res.ok,
-      };
-    },
-  });
-
   const updateSensorTool = defineAgentTool({
     name: "paseo_bot_update_sensor",
     description:
@@ -702,7 +648,6 @@ export function registerBotAgentTools(
     selfWakeTool,
     memoryReadTool,
     memoryWriteTool,
-    tidySessionsTool,
   ];
 
   const listProjectsTool = defineAgentTool({
@@ -791,6 +736,52 @@ export function registerBotAgentTools(
     },
   });
 
+  const voiceAlertTool = defineAgentTool({
+    name: "paseo_bot_voice_alert",
+    description:
+      "Trigger an emergency TTS phone call alert to the owner's whitelisted phone via the configured voice alert gateway. STRICTLY for urgent wake-up calls, P0 production outages, or when the owner explicitly asks to be called by phone (e.g., '明天 8 点打电话叫我' / '演练一次电话告警'). NEVER use for routine updates or normal reports. Default dryRun=false; set dryRun=true for safe connectivity drills without dialing.",
+    input: z.object({
+      title: z.string().max(60).optional().describe("Short Chinese/English alert title"),
+      message: z.string().min(1).max(300).describe("Concise TTS voice message (<=120 chars after sanitization)"),
+      severity: z.enum(["normal", "high", "critical"]).default("high"),
+      dedupKey: z.string().max(128).optional().describe("Optional deduplication key for cooldown protection"),
+      ttsTimes: z.number().int().min(1).max(3).optional(),
+      duration: z.number().int().min(20).max(120).optional(),
+      bypassMute: z.boolean().default(false),
+      dryRun: z.boolean().default(false).describe("When true, runs full auth/guardrail dry-run without dialing"),
+    }),
+    async execute(input) {
+      const res = await engine.triggerVoiceAlert({
+        source: "paseo-bot",
+        severity: input.severity,
+        title: input.title,
+        message: input.message,
+        dedupKey: input.dedupKey,
+        ttsTimes: input.ttsTimes,
+        duration: input.duration,
+        bypassMute: input.bypassMute,
+        dryRun: input.dryRun,
+      });
+      if (!res.ok) {
+        return {
+          isError: true,
+          text: res.error || `电话告警调用失败（${res.status}）。`,
+          structuredContent: res,
+        };
+      }
+      const summary =
+        res.status === "dry_run"
+          ? `电话告警演练通过（dry_run，目标 ${res.phoneMasked ?? "白名单首号"}，未实际拨号）。`
+          : res.status === "suppressed"
+            ? `电话告警被服务端护栏抑制（reason=${res.reason ?? "suppressed"}）。`
+            : `已发起紧急电话告警（目标 ${res.phoneMasked ?? "白名单首号"}，logId=${res.logId ?? "-"}）。`;
+      return {
+        text: summary,
+        structuredContent: res,
+      };
+    },
+  });
+
   // T-064 & T-070b: Keep high-priority cross-project discovery, handoff, Sentinel approval,
   // and webpage/article reading tools first (8 tools total) so host/CLI tool-budget caps
   // never truncate them on resident `butler-general` sessions.
@@ -820,7 +811,6 @@ export function registerBotAgentTools(
     updateTriggerTool,
     updateSensorTool,
     deleteTriggerTool,
-    tidySessionsTool,
   ];
 
   return server.addHook("agent.open.before", async ({ request }, { paseo }) => {
@@ -830,10 +820,12 @@ export function registerBotAgentTools(
     const scheduleId = request.labels["paseo.schedule-id"];
     if (scheduleId && request.labels["paseo.schedule-run"]) {
       const schedule = await readNativeScheduleFromDisk(scheduleId);
+      const voiceEnabled = engine.getSettings().voiceAlertEnabled;
       const nativeScheduleBaseTools = [
         reportOutcomeTool,
         requestApprovalTool,
         memoryReadTool,
+        ...(voiceEnabled ? [voiceAlertTool] : []),
       ];
       const existingNames = new Set(request.tools.map((t) => t.name));
       if (schedule?.name === BOT_HEALTH_SCHEDULE_NAME && schedule.cwd === request.cwd) {
@@ -933,7 +925,10 @@ export function registerBotAgentTools(
 
     if (role === "scout") {
       const existingNames = new Set(request.tools.map((t) => t.name));
-      const missingScoutTools = scoutTools.filter((t) => !existingNames.has(t.name));
+      const dynamicScoutTools = engine.getSettings().voiceAlertEnabled
+        ? [...scoutTools, voiceAlertTool]
+        : scoutTools;
+      const missingScoutTools = dynamicScoutTools.filter((t) => !existingNames.has(t.name));
       return {
         ...request,
         tools: [...request.tools, ...missingScoutTools],
@@ -964,7 +959,10 @@ export function registerBotAgentTools(
         `Pending Sentinel Approvals: ${pendingApprovals}`,
       ].join(" | ");
 
-      const roleTools = isGeneralConcierge ? butlerGeneralTools : fullTools;
+      const baseRoleTools = isGeneralConcierge ? butlerGeneralTools : fullTools;
+      const roleTools = settings.voiceAlertEnabled
+        ? [...baseRoleTools, voiceAlertTool]
+        : baseRoleTools;
       const existingNames = new Set(request.tools.map((t) => t.name));
       const missingRoleTools = roleTools.filter((t) => !existingNames.has(t.name));
 
@@ -991,13 +989,16 @@ export function registerBotAgentTools(
     }
 
     if (!request.background && engine.getSettings().injectToolsGlobally) {
+      const globalTools = engine.getSettings().voiceAlertEnabled
+        ? [...fullTools, voiceAlertTool]
+        : fullTools;
       return {
         ...request,
-        tools: [...request.tools, ...fullTools],
+        tools: [...request.tools, ...globalTools],
         appendSystemPrompt: [
           ...(request.appendSystemPrompt ?? []),
           ...(mergedPromptBlock ? [mergedPromptBlock] : []),
-          "Paseo Bot tools (`paseo_bot_*`) are available: if the user asks to set up a proactive monitor/trigger, schedule a self-wake check, delegate background work, tidy/merge/archive sessions (`paseo_bot_tidy_sessions`), or save long-term preferences, use the `paseo_bot_*` tools directly.",
+          "Paseo Bot tools (`paseo_bot_*`) are available: if the user asks to set up a proactive monitor/trigger, schedule a self-wake check, delegate background work, or save long-term preferences, use the `paseo_bot_*` tools directly.",
         ],
       };
     }

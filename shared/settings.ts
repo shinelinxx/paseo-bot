@@ -29,10 +29,6 @@ export const BotSettingsSchema = z.object({
   desktopNotify: z.boolean().default(true),
   hourlyWakeLimit: z.number().int().min(1).max(200).default(24),
   injectToolsGlobally: z.boolean().default(true),
-  autoRenameOnFirstTurn: z.boolean().default(true),
-  duplicateSessionHintOnCreate: z.boolean().default(true),
-  tidyIdleArchiveHours: z.number().int().min(1).max(720).default(24),
-  tidyWriteObsidianDigest: z.boolean().default(true),
   hidePinnedEmptyProjects: z.boolean().default(true),
   channelBridgeEnabled: z.boolean().default(false),
   channelBridgeOutboundUrl: z.string().default(""),
@@ -45,6 +41,11 @@ export const BotSettingsSchema = z.object({
   channelBridgeQuietHoursStart: z.string().default("23:30"),
   channelBridgeQuietHoursEnd: z.string().default("08:00"),
   approvalPublicBaseUrl: z.string().default(""),
+  voiceAlertEnabled: z.boolean().default(false),
+  voiceAlertBaseUrl: z.string().default(""),
+  voiceAlertToken: z.string().default(""),
+  voiceAlertApprovalEscalateMin: z.number().int().min(0).max(60).default(5),
+  voiceAlertAutoOnCriticalError: z.boolean().default(false),
 });
 
 export type BotSettings = z.output<typeof BotSettingsSchema>;

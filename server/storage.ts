@@ -316,9 +316,10 @@ export class BotStateStore {
       const loadedFeed = Array.isArray(parsed.feed)
         ? parsed.feed.slice(0, 200).map(normalizeFeedItem)
         : [];
-      const rawMessages = Array.isArray(parsed.messages)
-        ? parsed.messages
-            .slice(-200)
+      const initialParsedMessages = Array.isArray(parsed.messages)
+        ? parsed.messages.slice(-200)
+        : [];
+      const rawMessages = initialParsedMessages
             .map(sanitizeChatMessageForStorage)
             .filter((m) => {
               // Purge historical empty placeholder proactive/assistant noise ("处理完成。") while preserving user, approval, ack, and error messages
@@ -351,7 +352,7 @@ export class BotStateStore {
               }
               return nextLinks === m.links ? m : { ...m, links: nextLinks };
             })
-        : [];
+            .filter((m) => m !== null);
       const migratedMessages =
         rawMessages.length > 0
           ? rawMessages
@@ -389,10 +390,12 @@ export class BotStateStore {
         return true;
       });
 
-      // T-076: Stop persisting legacy unconsumed `feed` array (keep one-time read migration to `messages` above).
+      // T-076 & T-090 (ISS-013): Persist when legacy feed, synthetic approvals, done acks,
+      // or historical placeholder messages ("已处理完毕。") were pruned during load().
       const prunedDirtyState =
         cleanedApprovals.length !== rawApprovals.length ||
         cleanedMessages.length !== migratedMessages.length ||
+        rawMessages.length !== initialParsedMessages.length ||
         loadedFeed.length > 0;
 
       this.state = {

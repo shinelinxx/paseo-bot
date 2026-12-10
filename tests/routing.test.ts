@@ -114,7 +114,7 @@ test("L0 classifyMessageTier covers all 8 deterministic priority branches cleanl
 
   const overrideFast = classifyMessageTier({
     text: "帮我查一下服务器",
-    providerOverride: "antigravity/gemini-3.8-flash",
+    providerOverride: "antigravity/gemini-4-hydrogen",
   });
   assert.equal(overrideFast.tier, "L1");
   assert.equal(overrideFast.reason, "explicit_override");
@@ -240,7 +240,7 @@ test("L0 classifyMessageTier covers all 8 deterministic priority branches cleanl
 test("BotSettingsSchema tiered defaults and resolveTierProviderChain fallback & thinking levels", () => {
   assert.equal(DEFAULT_BOT_SETTINGS.butlerName, "Paseo Bot");
   assert.equal(DEFAULT_BOT_SETTINGS.userName, "");
-  assert.equal(DEFAULT_BOT_SETTINGS.fastProvider, "antigravity/gemini-3.8-flash");
+  assert.equal(DEFAULT_BOT_SETTINGS.fastProvider, "antigravity/gemini-4-hydrogen");
   assert.equal(DEFAULT_BOT_SETTINGS.fastFallbackProvider, "antigravity/gemini-4-hydrogen");
   assert.equal(DEFAULT_BOT_SETTINGS.fastThinking, "low");
   assert.equal(DEFAULT_BOT_SETTINGS.execProvider, "antigravity/gemini-4-carbon");
@@ -256,7 +256,7 @@ test("BotSettingsSchema tiered defaults and resolveTierProviderChain fallback & 
     chiefProvider: "codex/gpt-5.4",
   });
   assert.equal(customLegacy.chiefProvider, "codex/gpt-5.4");
-  assert.equal(customLegacy.fastProvider, "antigravity/gemini-3.8-flash");
+  assert.equal(customLegacy.fastProvider, "antigravity/gemini-4-hydrogen");
 
   const fullCatalog: CatalogProviderAvailability[] = [
     {
@@ -274,7 +274,7 @@ test("BotSettingsSchema tiered defaults and resolveTierProviderChain fallback & 
 
   // Primary available for all 3 tiers
   const l1Primary = resolveTierProviderChain("L1", {}, fullCatalog);
-  assert.equal(l1Primary.chosenProvider, "antigravity/gemini-3.8-flash");
+  assert.equal(l1Primary.chosenProvider, "antigravity/gemini-4-hydrogen");
   assert.equal(l1Primary.thinkingOptionId, "low");
   assert.equal(l1Primary.degraded, false);
 
@@ -299,7 +299,11 @@ test("BotSettingsSchema tiered defaults and resolveTierProviderChain fallback & 
       models: [{ id: "gemini-4-hydrogen" }, { id: "gemini-4-carbon" }],
     },
   ];
-  const l1ToHydrogen = resolveTierProviderChain("L1", {}, noFlashCatalog);
+  const l1ToHydrogen = resolveTierProviderChain(
+    "L1",
+    { fastProvider: "antigravity/gemini-3.8-flash" },
+    noFlashCatalog,
+  );
   assert.equal(l1ToHydrogen.chosenProvider, "antigravity/gemini-4-hydrogen");
   assert.equal(l1ToHydrogen.degraded, true);
 
@@ -874,7 +878,7 @@ test("ProactiveEngine single-stream sendChatMessage: L0 commands, warm L1 self-h
     // 3. L1 fast warm session + archived self-healing
     const chat1 = await engine.sendChatMessage({ text: "嗨" });
     assert.equal(chat1.tier, "L1");
-    assert.equal(chat1.modelUsed, "antigravity/gemini-3.8-flash");
+    assert.equal(chat1.modelUsed, "antigravity/gemini-4-hydrogen");
     const firstL1Id = store.get().l1AgentId!;
     assert.ok(firstL1Id);
     assert.equal(createdAgents.get(firstL1Id)?.thinkingOptionId, "low");
@@ -1986,17 +1990,17 @@ test("Warm L1 & Chief session reuse validates latest provider/model/thinking con
     await engine.start(fakeServer, fakeSettingsHandle as never);
     engine.attachPaseo(mockPaseo);
 
-    // Turn 1: creates warm L1 with default gemini-3.8-flash
+    // Turn 1: creates warm L1 with default gemini-4-hydrogen
     const turn1 = await engine.sendChatMessage({ text: "嗨" });
     assert.equal(turn1.tier, "L1");
-    assert.equal(turn1.modelUsed, "antigravity/gemini-3.8-flash");
+    assert.equal(turn1.modelUsed, "antigravity/gemini-4-hydrogen");
     const firstL1Id = store.get().l1AgentId!;
     assert.equal(firstL1Id, "agt_1");
 
     // Turn 2: unchanged config reuses agt_1
     const turn2 = await engine.sendChatMessage({ text: "早上好" });
     assert.equal(turn2.agentId, "agt_1");
-    assert.equal(turn2.modelUsed, "antigravity/gemini-3.8-flash");
+    assert.equal(turn2.modelUsed, "antigravity/gemini-4-hydrogen");
 
     // Case A: Settings updated via live settingsHandle subscription (fastProvider -> gemini-4-neon)
     currentSettings = {

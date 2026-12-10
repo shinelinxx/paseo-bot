@@ -112,7 +112,7 @@ const META_OR_CONDITIONAL_PREFIX_RE =
   /(?:若|如果|假如|一旦|当|每当|凡|凡是|遇到|未来|以后|后续|涉及|包含|含|出现|触发|关于|针对|对于|误判为|判定为|作为|规范|铁律|原则|规则|禁止|严禁|防止|避免|要求|规定)[^，,。！？!?\n]{0,10}$/u;
 
 const EXPLICIT_OPTION_LABEL_RE =
-  /^(?:(?:方案|选项|策略|方向|路径|版本|Option)\s*[A-Za-z1-9一二三四](?:[（(][^）)]{1,16}[）)])?)/iu;
+  /^(?:(?:方案|选项|策略|方向|路径|版本|Option)\s*[A-Za-z1-9一二三四](?:[（(][^）)]{1,48}[）)])?)/iu;
 
 const LETTER_OPTION_LABEL_RE = /^([A-D])[.、:：）)]\s+(\S.+)$/u;
 
@@ -401,6 +401,12 @@ function hasUnconditionalNoActionVeto(text: string): boolean {
  * T-055: When ≥2 explicit options + direct decision invitation are present, conditional default-branch clauses
  * (e.g. "若按现状执行方案 B 则本项已闭环，无需额外操作") must NOT falsely veto capture.
  */
+const USER_DIY_ADVICE_SIGNAL_RE =
+  /(?:你可以|建议你|如果你(?:想|必须|打算|要)|自己买|官网买|线下买|渠道买|礼品卡|刷信用卡|实体店|直接去买|自己操作)/iu;
+
+const AGENT_CONTINUATION_CUE_RE =
+  /(?:请(?:老板|您|你)?(?:拍板|批示|定夺|回复|确认)|批复后|确认后|选\s*[A-D]|方案\s*[A-D]\s*(?:\/|或|还是)|授权|放行|派发|启动|上线|发布)/iu;
+
 export function detectPendingDecisionFromReply(text: string): boolean {
   const clean = (text ?? "").replace(/\r\n/g, "\n").trim();
   if (!clean || clean.length < 8) return false;
@@ -456,6 +462,14 @@ export function detectPendingDecisionFromReply(text: string): boolean {
   }
 
   if (hasStructuralMultiOptionDecision) {
+    // T-090 (ISS-014): Filter pure user-DIY advice lists (e.g. "方案 1 / 方案 2 / 方案 3" shopping tips)
+    if (
+      !hasDirectRequest &&
+      USER_DIY_ADVICE_SIGNAL_RE.test(stripped) &&
+      !AGENT_CONTINUATION_CUE_RE.test(tailNonOptionLines)
+    ) {
+      return false;
+    }
     return true;
   }
 
@@ -557,7 +571,7 @@ export function extractDecisionOptions(rawText: string): ExtractedDecisionOption
     // Handle multiple inline options on a single line, e.g.:
     // "方案 A：立即灰度上线；方案 B：明天上午发布。请老板拍板选 A 还是选 B。"
     const inlineParts = line
-      .split(/(?=(?:方案|选项|Option)\s*[A-Za-z1-9一二三四](?:[（(][^）)]{1,16}[）)])?\s*[：:])/iu)
+      .split(/(?=(?:方案|选项|Option)\s*[A-Za-z1-9一二三四](?:[（(][^）)]{1,48}[）)])?\s*[：:])/iu)
       .map((p) => p.trim())
       .filter(Boolean);
     if (
@@ -576,18 +590,21 @@ export function extractDecisionOptions(rawText: string): ExtractedDecisionOption
 
     if (EXPLICIT_OPTION_LABEL_RE.test(line)) {
       let combined = line;
-      // If this line is just a heading like "方案 A（推荐）" without a colon/body, merge next descriptive line(s)
+      // If this line is just a heading like "方案 A（推荐 · ...）：" without a body, merge next descriptive line(s)
       const afterLabel = line.replace(EXPLICIT_OPTION_LABEL_RE, "").replace(/^[：:\-\s]+/, "").trim();
       if (!afterLabel && i + 1 < rawLines.length) {
-        const nextLine = cleanDecisionLine(rawLines[i + 1]);
-        if (
-          nextLine &&
-          !EXPLICIT_OPTION_LABEL_RE.test(nextLine) &&
-          !LETTER_OPTION_LABEL_RE.test(nextLine) &&
-          !/^(?:决策落盘路径|触发原因|关键背景)[：:]/u.test(nextLine)
-        ) {
-          combined = `${line.replace(/[：:\s]+$/, "")}：${nextLine}`;
-          i += 1;
+        for (let look = i + 1; look <= Math.min(i + 2, rawLines.length - 1); look += 1) {
+          const nextLine = cleanDecisionLine(rawLines[look]);
+          if (!nextLine) continue;
+          if (
+            !EXPLICIT_OPTION_LABEL_RE.test(nextLine) &&
+            !LETTER_OPTION_LABEL_RE.test(nextLine) &&
+            !/^(?:决策落盘路径|触发原因|关键背景)[：:]/u.test(nextLine)
+          ) {
+            combined = `${line.replace(/[：:\s]+$/, "")}：${nextLine}`;
+            i = look;
+          }
+          break;
         }
       }
       explicitOptions.push(combined);
@@ -748,16 +765,35 @@ export function buildMagicLinkApprovalPushText(input: {
     normalizeKey(rawTitle) === normalizeKey(group) ||
     (normalizeKey(group).length >= 3 && normalizeKey(rawTitle) === normalizeKey(group).replace(/项目组$/, ""));
 
+  const COLLOQUIAL_EXCLAMATION_LEAD_RE =
+    /^(?:完全可以|简直是?绝配|这直接帮我们|一针见血|太好了|没问题|好主意|收到|明白|了解|好的|是的|没错|太棒了|非常赞|很有道理)/u;
+
   let effectiveTitle = rawTitle;
   if (isDuplicateTitle && input.fallbackSummary?.trim()) {
-    const firstSentence = input.fallbackSummary
-      .replace(/\r\n/g, "\n")
+    const normalizedSummary = input.fallbackSummary.replace(/\r\n/g, "\n");
+    const headingMatch = /^\s*#{1,4}\s+([^\n]+)/m.exec(normalizedSummary);
+    const headingCandidate = headingMatch?.[1]
+      ?.replace(/^\s*>\s?/, "")
+      .replace(/[*`#]/g, "")
+      .trim();
+    const sentences = normalizedSummary
       .split(/\n|[。！？!?]/u)
-      .map((s) => s.replace(/[*`#>]/g, "").trim())
-      .find((s) => s.length >= 4 && normalizeKey(s) !== normalizeKey(group));
-    if (firstSentence) {
+      .map((s) => s.replace(/^\s*>\s?/, "").replace(/[*`#]/g, "").trim())
+      .filter((s) => s.length >= 4 && normalizeKey(s) !== normalizeKey(group));
+    const substantiveSentence =
+      (headingCandidate &&
+      headingCandidate.length >= 4 &&
+      normalizeKey(headingCandidate) !== normalizeKey(group) &&
+      !COLLOQUIAL_EXCLAMATION_LEAD_RE.test(headingCandidate)
+        ? headingCandidate
+        : undefined) ??
+      sentences.find((s) => !COLLOQUIAL_EXCLAMATION_LEAD_RE.test(s)) ??
+      sentences[0];
+    if (substantiveSentence) {
       effectiveTitle =
-        firstSentence.length > 28 ? `${firstSentence.slice(0, 27).trimEnd()}…` : firstSentence;
+        substantiveSentence.length > 28
+          ? `${substantiveSentence.slice(0, 27).trimEnd()}…`
+          : substantiveSentence;
     } else {
       effectiveTitle = "";
     }
@@ -774,7 +810,8 @@ export function buildMagicLinkApprovalPushText(input: {
             label: o.label.trim(),
             description: (o.description ?? "")
               .replace(/\r\n/g, " ")
-              .replace(/[*`#>]/g, "")
+              .replace(/(?:^|\n)\s*>\s?/g, " ")
+              .replace(/[*`#]/g, "")
               .replace(/\s+/g, " ")
               .trim(),
           }))
@@ -785,6 +822,9 @@ export function buildMagicLinkApprovalPushText(input: {
 
   const isMulti = structuredOptions.length >= 2;
   const titleSuffix = effectiveTitle ? `：${effectiveTitle}` : "";
+  const isNumericOptions =
+    isMulti &&
+    structuredOptions.every((o) => /^(?:方案|选项|Option)\s*[1-9]/iu.test(o.label));
 
   const lines: string[] = [];
   if (isMulti) {
@@ -801,7 +841,11 @@ export function buildMagicLinkApprovalPushText(input: {
       }
     }
     lines.push(`详情与一键决策（24小时有效）：${input.linkUrl}`);
-    lines.push(`也可直接回「选A」/「选B」（附短码如「选A ${input.shortCode}」）或「取消」。`);
+    lines.push(
+      isNumericOptions
+        ? `也可直接回「选1」/「选2」（附短码如「选1 ${input.shortCode}」）或「取消」。`
+        : `也可直接回「选A」/「选B」（附短码如「选A ${input.shortCode}」）或「取消」。`,
+    );
   } else {
     lines.push(`${group}有一项审批待你确认${titleSuffix}`);
     lines.push(`详情与一键决策（24小时有效）：${input.linkUrl}`);

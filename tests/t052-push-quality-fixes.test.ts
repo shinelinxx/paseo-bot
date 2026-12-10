@@ -55,6 +55,7 @@ test("ISS-008: all native Paseo schedules receive reporting tools and publish di
           desktopNotify: false,
           channelBridgeEnabled: true,
           channelBridgeOutboundUrl: "http://127.0.0.1:19999/mock-wechat",
+          channelBridgeQuietHoursEnabled: false,
           channelBridgeCoalesceSec: 0,
         },
       }),

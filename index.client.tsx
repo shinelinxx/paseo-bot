@@ -8,11 +8,13 @@ import {
   getLiveBotSnapshot,
   optimisticSetGlobalPaused,
   registerBotFullSync,
+  requestComposerFocus,
   setLiveBotSnapshot,
   setLiveBotSummary,
   setRequestedDrawerSection,
   type ManagementDrawerSection,
 } from "./client/store";
+import { mountGlobalBotShortcut } from "./client/web";
 import {
   getBotSnapshotRpc,
   SCREEN_ID,
@@ -97,7 +99,19 @@ export default function contribute(client: PluginClientContext) {
     void summarySub.ready.catch(() => undefined);
   }, 1000);
 
+  const openPrimaryBotEntry = (
+    openScreenFn: PluginClientContext["openScreen"] = client.openScreen,
+  ) => {
+    setRequestedDrawerSection(null);
+    requestComposerFocus();
+    openScreenFn({ screenId: SCREEN_ID });
+  };
+
   const cleanups = [
+    mountGlobalBotShortcut(() => {
+      openPrimaryBotEntry(client.openScreen);
+    }),
+
     client.addScreen({
       id: SCREEN_ID,
       title: messages.message("pluginTitle"),
@@ -131,7 +145,7 @@ export default function contribute(client: PluginClientContext) {
           return;
         }
         setRequestedDrawerSection(null);
-        openScreen({ screenId: SCREEN_ID });
+        openPrimaryBotEntry(openScreen);
         if (target === "chat") return;
         await rpc(sendChatMessageRpc, {
           text: raw,
@@ -144,11 +158,22 @@ export default function contribute(client: PluginClientContext) {
       id: "paseo-bot-open",
       title: messages.message("cmdOpenConsole"),
       icon: "Bot",
-      keywords: ["bot", "butler", "wish", "chat", "管家", "自动规则", "后台", "定时"],
+      keywords: [
+        "bot",
+        "butler",
+        "wish",
+        "chat",
+        "shortcut",
+        "cmd+shift+b",
+        "ctrl+shift+b",
+        "管家",
+        "自动规则",
+        "后台",
+        "定时",
+      ],
       context: "global",
       onSelect({ openScreen }) {
-        setRequestedDrawerSection(null);
-        openScreen({ screenId: SCREEN_ID });
+        openPrimaryBotEntry(openScreen);
       },
     }),
 

@@ -94,21 +94,29 @@ export function parseStructuredDecisionOptions(
     const raw = rawOptionLines[i].replace(/^[·•\-*]\s*/, "").trim();
     if (!raw) continue;
     const m =
-      /^(?:(?:方案|选项|策略|方向|路径|版本|Option)\s*([A-Za-z1-9一二三四])|([A-D])[.、:：）)])(?:\s*[（(]([^）)]{1,16})[）)])?\s*[：:\-]?\s*(.*)$/iu.exec(
+      /^(?:(?:方案|选项|策略|方向|路径|版本|Option)\s*([A-Za-z1-9一二三四])|([A-D])[.、:：）)])(?:\s*[（(]([^）)]{1,48})[）)])?\s*[：:\-]?\s*(.*)$/iu.exec(
         raw,
       );
     const id = (m?.[1] || m?.[2] || String.fromCharCode(65 + i)).toUpperCase();
     const tag = (m?.[3] || "").trim();
     const recommended = /推荐|recommended|首选/iu.test(tag || raw);
-    const body = (m?.[4] || raw).trim();
+    const body = (m?.[4] || (m ? "" : raw)).trim();
+    const subtitleFromTag = tag
+      .replace(/^(?:推荐|备选|首选|recommended)\s*[·•:：\-—/|,，]?\s*/iu, "")
+      .trim();
     const labelBase = m?.[1] ? `方案 ${id}` : m?.[2] ? `选项 ${id}` : `方案 ${id}`;
-    const label = recommended ? `${labelBase}（推荐）` : tag ? `${labelBase}（${tag}）` : labelBase;
+    const shortTag = tag.length <= 16 ? tag : "";
+    const label = recommended ? `${labelBase}（推荐）` : shortTag ? `${labelBase}（${shortTag}）` : labelBase;
+    const description =
+      body && subtitleFromTag && !body.includes(subtitleFromTag)
+        ? `${subtitleFromTag}：${body}`
+        : body || subtitleFromTag || tag || label;
     if (usedIds.has(id)) continue;
     usedIds.add(id);
     out.push({
       id,
       label,
-      description: body || label,
+      description,
       ...(recommended ? { recommended: true } : {}),
     });
   }

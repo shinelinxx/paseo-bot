@@ -13,6 +13,7 @@ import {
   StyleSheet,
   Text,
   View,
+  type GestureResponderEvent,
 } from "react-native";
 import type {
   ChatInlineLink,
@@ -20,7 +21,8 @@ import type {
   ChatMessageImage,
 } from "../shared/contracts";
 import type { TranslateFn } from "./ConsoleModals";
-import { isDarkSurfaceColor } from "./helpers";
+import { formatQuoteSnippet, isDarkSurfaceColor } from "./helpers";
+import { hasWebTextSelection } from "./web";
 
 type PluginTheme = PluginScreenProps["theme"];
 
@@ -53,7 +55,23 @@ const MARKDOWN_SYNTAX_RE =
   /(\*\*|__|`|\]\(|https?:\/\/|paseo:\/\/|^\s*(?:#{1,6}\s|[-*+]\s|\d+\.\s|>\s)|\|.+\|)/m;
 const INLINE_LINK_SIGNAL_RE = /https?:\/\/|paseo:\/\/|file:\/\/|\]\(/i;
 // Consume fenced and inline code first so example links stay literal.
-const MARKDOWN_LINK_RE = /^`{3,}[^\n]*\n[\s\S]*?(?:^\s*`{3,}[^\n]*|(?![\s\S]))|~~~[^\n]*\n[\s\S]*?(?:^\s*~~~[^\n]*|(?![\s\S]))|`+[^`\n]+`+|(?<!!)(?<!\\)\[([^\]\n]+)\]\(<?((?:paseo:\/\/agent\/|https?:\/\/|file:\/\/)[^)>\s]+)>?(?:\s+"[^"\n]*")?\)/gim;
+const MARKDOWN_LINK_RE = /^`{3,}[^\n]*\n[\s\S]*?(?:^\s*`{3,}[^\n]*|(?![\s\S]))|~~~[^\n]*\n[\s\S]*?(?:^\s*~~~[^\n]*|(?![\s\S]))|`+[^`\n]+`+|(?<!!)(?<!\\)\[([^\]\n]+)\]\(<?((?:paseo:\/\/agent\/|https?:\/\/|file:\/\/|\/(?!\/))[^)>\s]+)>?(?:\s+"[^"\n]*")?\)/gim;
+const BARE_POSIX_PATH_RE = /^\/(?!\/)[^)\s>]+$/;
+// Trailing editor line/column or anchor suffix, e.g. :10, :10:5, :10-20, #L10, #L10-L20
+const FILE_LINE_SUFFIX_RE = /(?::\d+(?::\d+)?(?:-\d+(?::\d+)?)?|#L\d+(?:-L?\d+)?)$/i;
+
+function isBarePosixPath(url: string): boolean {
+  return BARE_POSIX_PATH_RE.test(url);
+}
+
+function isFileLinkUrl(url: string): boolean {
+  return /^file:/i.test(url) || isBarePosixPath(url);
+}
+
+function stripFileLineSuffix(path: string): string {
+  const stripped = path.replace(FILE_LINE_SUFFIX_RE, "");
+  return stripped.length > 1 ? stripped : path;
+}
 
 function hasMarkdownSyntax(text: string): boolean {
   return MARKDOWN_SYNTAX_RE.test(text);
@@ -85,14 +103,37 @@ const styles = StyleSheet.create({
     maxWidth: "78%",
     gap: 4,
   },
+  userBubbleRow: {
+    flexDirection: "row",
+    alignItems: "flex-end",
+    gap: 6,
+  },
   userBubbleMax: {
     maxWidth: 520,
   },
   userBubble: {
+    flexShrink: 1,
     paddingVertical: 10,
     paddingHorizontal: 15,
     borderRadius: 20,
     gap: 8,
+  },
+  userQuoteBar: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 6,
+    paddingLeft: 8,
+    paddingRight: 8,
+    paddingVertical: 4,
+    borderRadius: 8,
+    borderLeftWidth: 2.5,
+    backgroundColor: "rgba(255,255,255,0.14)",
+  },
+  userQuoteText: {
+    fontSize: 12,
+    lineHeight: 16,
+    flexShrink: 1,
+    opacity: 0.9,
   },
   userText: {
     fontSize: 14.5,
@@ -177,13 +218,19 @@ const styles = StyleSheet.create({
     fontWeight: "500",
     textDecorationLine: "underline",
   },
+  bubbleActionsRow: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 4,
+    marginBottom: 2,
+    flexShrink: 0,
+  },
   copyIconBtn: {
     width: 26,
     height: 26,
     borderRadius: 999,
     alignItems: "center",
     justifyContent: "center",
-    marginBottom: 2,
   },
   quickActionsRow: {
     flexDirection: "row",
@@ -315,22 +362,37 @@ function extractSupplementalLinks(
   explicitLinks: readonly ChatInlineLink[],
 ): ChatInlineLink[] {
   const extras: ChatInlineLink[] = [];
-  const seenUrls = new Set<string>();
+  const seenKeys = new Set<string>();
 
-  for (const [, label, url] of text.matchAll(MARKDOWN_LINK_RE)) {
-    if (!url || seenUrls.has(url)) continue;
-    seenUrls.add(url);
-    const kind = /^file:/i.test(url) ? "file" : url.startsWith("paseo://agent/") ? "agent" : "external";
+  for (const [, label, rawUrl] of text.matchAll(MARKDOWN_LINK_RE)) {
+    if (!rawUrl) continue;
+    const isFile = isFileLinkUrl(rawUrl);
+    const kind: ChatInlineLink["kind"] = isFile
+      ? "file"
+      : rawUrl.startsWith("paseo://agent/")
+        ? "agent"
+        : "external";
+    const dedupKey = isFile ? `file:${fileLinkPath(rawUrl)}` : rawUrl;
+    if (seenKeys.has(dedupKey)) continue;
+    seenKeys.add(dedupKey);
+    const url = isBarePosixPath(rawUrl) ? `file://${fileLinkPath(rawUrl)}` : rawUrl;
     if (Platform.OS !== "web" || kind === "file") {
       extras.push({ label: label.trim(), url, kind });
     }
   }
 
   for (const lnk of explicitLinks) {
-    const url = lnk.url.trim();
-    if (!url || seenUrls.has(url)) continue;
-    seenUrls.add(url);
-    extras.push(lnk);
+    const rawUrl = lnk.url.trim();
+    if (!rawUrl) continue;
+    const isFile = lnk.kind === "file" || isFileLinkUrl(rawUrl);
+    const dedupKey = isFile ? `file:${fileLinkPath(rawUrl)}` : rawUrl;
+    if (seenKeys.has(dedupKey)) continue;
+    seenKeys.add(dedupKey);
+    extras.push(
+      isFile && isBarePosixPath(rawUrl)
+        ? { ...lnk, url: `file://${fileLinkPath(rawUrl)}`, kind: "file" }
+        : lnk,
+    );
   }
 
   return extras;
@@ -338,21 +400,31 @@ function extractSupplementalLinks(
 
 function renderableMarkdown(text: string): string {
   return text.replace(MARKDOWN_LINK_RE, (link, label?: string, url?: string) =>
-    label && url && /^file:/i.test(url) ? label : link,
+    label && url && isFileLinkUrl(url) ? label : link,
   );
 }
 
 function fileLinkPath(url: string): string {
-  if (!/^file:\/\//i.test(url)) return url;
-  const path = url.replace(/^file:\/\/localhost\//i, "file:///").slice("file://".length);
+  const trimmed = url.trim();
+  if (isBarePosixPath(trimmed)) {
+    const clean = stripFileLineSuffix(trimmed);
+    try {
+      return decodeURIComponent(clean);
+    } catch {
+      return clean;
+    }
+  }
+  if (!/^file:\/\//i.test(trimmed)) return stripFileLineSuffix(trimmed);
+  const path = trimmed.replace(/^file:\/\/localhost\//i, "file:///").slice("file://".length);
   const localPath = /^\/[a-z]:\//i.test(path) ? path.slice(1) : path;
   const hostPath = localPath.startsWith("/") || /^[a-z]:\//i.test(localPath)
     ? localPath
     : `//${localPath}`;
+  const clean = stripFileLineSuffix(hostPath);
   try {
-    return decodeURIComponent(hostPath);
+    return decodeURIComponent(clean);
   } catch {
-    return hostPath;
+    return clean;
   }
 }
 
@@ -386,28 +458,45 @@ function ImagePreview({ image, index, single, theme, t }: {
   );
 }
 
+export interface BubbleContextMenuAnchor {
+  pageX?: number;
+  pageY?: number;
+  isRightClick?: boolean;
+}
+
 export interface ChatBubbleProps {
   message: ChatMessage;
+  quotedMessage?: ChatMessage;
+  butlerName?: string;
+  highlighted?: boolean;
   isLastInGroup: boolean;
   isPendingAck: boolean;
   theme: PluginTheme;
   t: TranslateFn;
   onOpenAgent: (agentId: string) => void;
+  onQuote?: (message: ChatMessage) => void;
+  onJumpToMessage?: (messageId: string) => void;
+  onOpenContextMenu?: (message: ChatMessage, anchor: BubbleContextMenuAnchor) => void;
 }
 
 export const ChatBubble = memo(function ChatBubble({
   message,
+  quotedMessage,
+  butlerName,
+  highlighted = false,
   isLastInGroup,
   isPendingAck,
   theme,
   t,
   onOpenAgent,
+  onQuote,
+  onJumpToMessage,
+  onOpenContextMenu,
 }: ChatBubbleProps) {
   const toast = useToast();
   const bubbleContainerRef = useRef<View>(null);
 
   const [hovered, setHovered] = useState(false);
-  const [tappedCopyVisible, setTappedCopyVisible] = useState(false);
 
   const isDark = useMemo(
     () => isDarkSurfaceColor(theme.colors.surface0),
@@ -429,7 +518,7 @@ export const ChatBubble = memo(function ChatBubble({
     (rawUrl: string, kind?: ChatInlineLink["kind"]) => {
       const url = rawUrl.trim();
       if (!url) return;
-      if (kind === "file" || /^file:\/\//i.test(url)) {
+      if (kind === "file" || isFileLinkUrl(url)) {
         void copyText(fileLinkPath(url))
           .then(() => toast.show(t("bubbleFilePathCopied"), { variant: "success" }))
           .catch(() => toast.error(t("bubbleFilePathCopyFailed")));
@@ -465,7 +554,11 @@ export const ChatBubble = memo(function ChatBubble({
       if (!anchor) return;
       const href = (anchor.getAttribute?.("href") ?? anchor.href ?? "").trim();
       if (!href) return;
-      if (href.startsWith("paseo://agent/") || /^(?:https?|file):\/\//i.test(href)) {
+      if (
+        href.startsWith("paseo://agent/") ||
+        /^(?:https?|file):\/\//i.test(href) ||
+        isBarePosixPath(href)
+      ) {
         ev.preventDefault?.();
         ev.stopPropagation?.();
         handleNavigateUrl(href);
@@ -481,11 +574,47 @@ export const ChatBubble = memo(function ChatBubble({
   const handleCopy = useCallback(() => {
     void copyText(message.text)
       .then(() => {
-        setTappedCopyVisible(false);
         toast.show(t("copiedToast"), { variant: "success" });
       })
       .catch(() => undefined);
   }, [t, toast, message.text]);
+
+  const handleQuote = useCallback(() => {
+    onQuote?.(message);
+  }, [message, onQuote]);
+
+  const handleLongPress = useCallback(
+    (e: GestureResponderEvent) => {
+      if (Platform.OS === "web" || !onOpenContextMenu) return;
+      onOpenContextMenu(message, {
+        pageX: e.nativeEvent?.pageX,
+        pageY: e.nativeEvent?.pageY,
+        isRightClick: false,
+      });
+    },
+    [message, onOpenContextMenu],
+  );
+
+  const handleContextMenu = useCallback(
+    (ev: {
+      preventDefault?(): void;
+      stopPropagation?(): void;
+      clientX?: number;
+      clientY?: number;
+      nativeEvent?: { clientX?: number; clientY?: number };
+    }) => {
+      if (Platform.OS !== "web" || !onOpenContextMenu) return;
+      if (hasWebTextSelection()) return;
+      ev.preventDefault?.();
+      ev.stopPropagation?.();
+      onOpenContextMenu(message, {
+        pageX: ev.clientX ?? ev.nativeEvent?.clientX,
+        pageY: ev.clientY ?? ev.nativeEvent?.clientY,
+        isRightClick: true,
+      });
+    },
+    [message, onOpenContextMenu],
+  );
 
   const supplementalLinks = useMemo(
     () =>
@@ -556,41 +685,96 @@ export const ChatBubble = memo(function ChatBubble({
     const images = message.images ?? [];
     const hideFallbackImageText =
       images.length > 0 && /^\[附\s*\d+\s*张图片\]$/.test(message.text.trim());
+    const showUserActions = Platform.OS === "web" && hovered && Boolean(onQuote);
+    const quoteSender = quotedMessage
+      ? quotedMessage.role === "user"
+        ? t("quoteSenderYou")
+        : butlerName || "Paseo Bot"
+      : "";
+    const quoteSnippet = quotedMessage
+      ? formatQuoteSnippet(quotedMessage.text, 44)
+      : "";
 
     return (
-      <View style={[styles.userRow, styles.userBubbleMax]}>
-        <View
-          style={[
-            styles.userBubble,
-            {
-              backgroundColor: theme.colors.accent,
-              borderBottomRightRadius: isLastInGroup ? 6 : 20,
-            },
-          ]}
-        >
-          {images.length > 0 ? (
-            <View style={styles.userImagesGrid}>
-              {images.map((img, idx) => (
-                <ImagePreview
-                  key={idx}
-                  image={img}
-                  index={idx + 1}
-                  single={images.length === 1}
-                  theme={theme}
-                  t={t}
-                />
-              ))}
+      <View
+        style={[styles.userRow, styles.userBubbleMax]}
+        // @ts-expect-error React Native Web supports pointer hover and contextmenu events
+        onMouseEnter={() => setHovered(true)}
+        onMouseLeave={() => setHovered(false)}
+        onContextMenu={handleContextMenu}
+      >
+        <View style={styles.userBubbleRow}>
+          {showUserActions ? (
+            <View style={styles.bubbleActionsRow}>
+              <Pressable
+                accessibilityRole="button"
+                accessibilityLabel={t("bubbleQuoteA11y")}
+                onPress={handleQuote}
+                style={[styles.copyIconBtn, { backgroundColor: theme.colors.surface1 }]}
+              >
+                <Icon name="Reply" size={12} color={theme.colors.foregroundMuted} />
+              </Pressable>
             </View>
           ) : null}
 
-          {!hideFallbackImageText && message.text.trim().length > 0 ? (
-            <Text
-              selectable
-              style={[styles.userText, { color: theme.colors.accentForeground }]}
-            >
-              {message.text}
-            </Text>
-          ) : null}
+          <Pressable
+            delayLongPress={350}
+            onLongPress={handleLongPress}
+            style={[
+              styles.userBubble,
+              {
+                backgroundColor: theme.colors.accent,
+                borderBottomRightRadius: isLastInGroup ? 6 : 20,
+                borderWidth: highlighted ? 2 : 0,
+                borderColor: highlighted ? theme.colors.foreground : "transparent",
+              },
+            ]}
+          >
+            {message.replyToMessageId ? (
+              <Pressable
+                accessibilityRole="button"
+                accessibilityLabel={t("quoteJumpA11y")}
+                onPress={() => onJumpToMessage?.(message.replyToMessageId!)}
+                style={[
+                  styles.userQuoteBar,
+                  { borderLeftColor: theme.colors.accentForeground },
+                ]}
+              >
+                <Text
+                  numberOfLines={1}
+                  style={[styles.userQuoteText, { color: theme.colors.accentForeground }]}
+                >
+                  {quotedMessage
+                    ? `${quoteSender} · ${quoteSnippet || t("quoteEarlierMessage")}`
+                    : t("quoteEarlierMessage")}
+                </Text>
+              </Pressable>
+            ) : null}
+
+            {images.length > 0 ? (
+              <View style={styles.userImagesGrid}>
+                {images.map((img, idx) => (
+                  <ImagePreview
+                    key={idx}
+                    image={img}
+                    index={idx + 1}
+                    single={images.length === 1}
+                    theme={theme}
+                    t={t}
+                  />
+                ))}
+              </View>
+            ) : null}
+
+            {!hideFallbackImageText && message.text.trim().length > 0 ? (
+              <Text
+                selectable={Platform.OS === "web"}
+                style={[styles.userText, { color: theme.colors.accentForeground }]}
+              >
+                {message.text}
+              </Text>
+            ) : null}
+          </Pressable>
         </View>
 
         {message.status === "sending" ? (
@@ -611,32 +795,29 @@ export const ChatBubble = memo(function ChatBubble({
   const needsSubtleBorder = bubbleBg === theme.colors.surface0;
   const showThinkingDots =
     message.status === "thinking" && (message.kind !== "ack" || isPendingAck);
-  const showCopyAffordance = hovered || tappedCopyVisible;
+  const showActionsAffordance = Platform.OS === "web" && hovered;
   const trimmedText = message.text.trim();
 
   return (
     <View
       style={[styles.assistantOuter, styles.assistantBubbleMax]}
-      // @ts-expect-error React Native Web supports pointer hover events on View/Pressable
+      // @ts-expect-error React Native Web supports pointer hover and contextmenu events
       onMouseEnter={() => setHovered(true)}
       onMouseLeave={() => setHovered(false)}
+      onContextMenu={handleContextMenu}
     >
       <View style={styles.assistantBubbleRow}>
         <Pressable
           ref={bubbleContainerRef}
-          onLongPress={handleCopy}
-          onPress={() => {
-            if (Platform.OS !== "web") {
-              setTappedCopyVisible((v) => !v);
-            }
-          }}
+          delayLongPress={350}
+          onLongPress={handleLongPress}
           style={[
             styles.assistantBubble,
             {
               backgroundColor: bubbleBg,
               borderBottomLeftRadius: isLastInGroup ? 6 : 20,
-              borderWidth: needsSubtleBorder ? 1 : 0,
-              borderColor: theme.colors.border,
+              borderWidth: highlighted ? 1.5 : needsSubtleBorder ? 1 : 0,
+              borderColor: highlighted ? theme.colors.accent : theme.colors.border,
             },
           ]}
         >
@@ -645,7 +826,7 @@ export const ChatBubble = memo(function ChatBubble({
               <Markdown>{renderableMarkdown(message.text)}</Markdown>
             ) : (
               <Text
-                selectable
+                selectable={Platform.OS === "web"}
                 style={[
                   styles.assistantPlainText,
                   { color: theme.colors.foreground },
@@ -706,15 +887,29 @@ export const ChatBubble = memo(function ChatBubble({
           ) : null}
         </Pressable>
 
-        {showCopyAffordance && trimmedText.length > 0 ? (
-          <Pressable
-            accessibilityRole="button"
-            accessibilityLabel={t("bubbleCopyA11y")}
-            onPress={handleCopy}
-            style={[styles.copyIconBtn, { backgroundColor: theme.colors.surface1 }]}
-          >
-            <Icon name="Copy" size={12} color={theme.colors.foregroundMuted} />
-          </Pressable>
+        {showActionsAffordance && (trimmedText.length > 0 || Boolean(onQuote)) ? (
+          <View style={styles.bubbleActionsRow}>
+            {onQuote ? (
+              <Pressable
+                accessibilityRole="button"
+                accessibilityLabel={t("bubbleQuoteA11y")}
+                onPress={handleQuote}
+                style={[styles.copyIconBtn, { backgroundColor: theme.colors.surface1 }]}
+              >
+                <Icon name="Reply" size={12} color={theme.colors.foregroundMuted} />
+              </Pressable>
+            ) : null}
+            {trimmedText.length > 0 ? (
+              <Pressable
+                accessibilityRole="button"
+                accessibilityLabel={t("bubbleCopyA11y")}
+                onPress={handleCopy}
+                style={[styles.copyIconBtn, { backgroundColor: theme.colors.surface1 }]}
+              >
+                <Icon name="Copy" size={12} color={theme.colors.foregroundMuted} />
+              </Pressable>
+            ) : null}
+          </View>
         ) : null}
       </View>
     </View>

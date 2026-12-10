@@ -25,6 +25,14 @@ export interface DraftImageAttachment {
   sizeBytes?: number;
 }
 
+export const PINNED_PROJECT_IDLE_TTL_MS = 15 * 60 * 1000;
+
+export interface PinnedProject {
+  cwd: string;
+  label: string;
+  pinnedAtMs: number;
+}
+
 export type ManagementDrawerSection = "rules" | "memory";
 
 const DEFAULT_ROUTING_TELEMETRY: RoutingTelemetry = {
@@ -72,6 +80,11 @@ let deepThinkEnabled = false;
 let pendingChatSends = 0;
 let wishDraftText = "";
 let wishDraftImages: DraftImageAttachment[] = [];
+let replyTarget: ChatMessage | null = null;
+let pinnedProject: PinnedProject | null = null;
+let pinnedProjectTimer: ReturnType<typeof setTimeout> | null = null;
+let composerFocusSeq = 0;
+let composerFocusPending = false;
 
 interface PendingOptimisticChatMessage {
   item: ChatMessage;
@@ -171,6 +184,9 @@ const deepThinkListeners = new Set<() => void>();
 const chatSendListeners = new Set<() => void>();
 const wishDraftListeners = new Set<() => void>();
 const wishDraftImagesListeners = new Set<() => void>();
+const replyTargetListeners = new Set<() => void>();
+const pinnedProjectListeners = new Set<() => void>();
+const composerFocusListeners = new Set<() => void>();
 
 const IDLE_BEACON: BeaconState = {
   status: "idle",
@@ -296,7 +312,11 @@ function reconcileWorkspaces(prev: KnownWorkspace[], next: KnownWorkspace[]): Kn
   if (prev.length === next.length) {
     let same = true;
     for (let i = 0; i < prev.length; i += 1) {
-      if (prev[i].cwd !== next[i].cwd || prev[i].label !== next[i].label) {
+      if (
+        prev[i].cwd !== next[i].cwd ||
+        prev[i].label !== next[i].label ||
+        prev[i].hasCoordinator !== next[i].hasCoordinator
+      ) {
         same = false;
         break;
       }
@@ -881,7 +901,7 @@ export function consumeRequestedDrawerSection(): ManagementDrawerSection | null 
   return section;
 }
 
-function subscribeBotStore(listener: () => void): () => void {
+export function subscribeBotStore(listener: () => void): () => void {
   listeners.add(listener);
   return () => {
     listeners.delete(listener);
@@ -1091,6 +1111,155 @@ export function useWishDraftImages(): DraftImageAttachment[] {
   );
 }
 
+function emitReplyTarget(): void {
+  for (const listener of replyTargetListeners) {
+    listener();
+  }
+}
+
+export function getReplyTarget(): ChatMessage | null {
+  return replyTarget;
+}
+
+export function setReplyTarget(next: ChatMessage | null): void {
+  if (replyTarget?.id === next?.id && replyTarget === next) return;
+  replyTarget = next;
+  emitReplyTarget();
+}
+
+export function clearReplyTarget(): void {
+  if (!replyTarget) return;
+  replyTarget = null;
+  emitReplyTarget();
+}
+
+function subscribeReplyTarget(listener: () => void): () => void {
+  replyTargetListeners.add(listener);
+  return () => {
+    replyTargetListeners.delete(listener);
+  };
+}
+
+export function useReplyTarget(): ChatMessage | null {
+  return useSyncExternalStore(subscribeReplyTarget, getReplyTarget, getReplyTarget);
+}
+
+function emitPinnedProject(): void {
+  for (const listener of pinnedProjectListeners) {
+    listener();
+  }
+}
+
+function clearPinnedProjectTimer(): void {
+  if (pinnedProjectTimer) {
+    clearTimeout(pinnedProjectTimer);
+    pinnedProjectTimer = null;
+  }
+}
+
+function schedulePinnedProjectExpiry(): void {
+  clearPinnedProjectTimer();
+  if (!pinnedProject) return;
+  pinnedProjectTimer = setTimeout(() => {
+    pinnedProjectTimer = null;
+    if (pinnedProject) {
+      pinnedProject = null;
+      emitPinnedProject();
+    }
+  }, PINNED_PROJECT_IDLE_TTL_MS);
+}
+
+export function getPinnedProject(): PinnedProject | null {
+  return pinnedProject;
+}
+
+export function getActivePinnedProject(): PinnedProject | null {
+  if (!pinnedProject) return null;
+  if (Date.now() - pinnedProject.pinnedAtMs >= PINNED_PROJECT_IDLE_TTL_MS) {
+    clearPinnedProjectTimer();
+    pinnedProject = null;
+    emitPinnedProject();
+    return null;
+  }
+  return pinnedProject;
+}
+
+export function setPinnedProject(next: { cwd: string; label: string } | null): void {
+  if (!next || !next.cwd.trim()) {
+    clearPinnedProject();
+    return;
+  }
+  const cleanCwd = next.cwd.trim();
+  const cleanLabel = next.label.trim() || cleanCwd;
+  pinnedProject = {
+    cwd: cleanCwd,
+    label: cleanLabel,
+    pinnedAtMs: Date.now(),
+  };
+  schedulePinnedProjectExpiry();
+  emitPinnedProject();
+}
+
+export function touchPinnedProjectActivity(): void {
+  if (!pinnedProject) return;
+  pinnedProject = {
+    ...pinnedProject,
+    pinnedAtMs: Date.now(),
+  };
+  schedulePinnedProjectExpiry();
+}
+
+export function clearPinnedProject(): void {
+  clearPinnedProjectTimer();
+  if (!pinnedProject) return;
+  pinnedProject = null;
+  emitPinnedProject();
+}
+
+function subscribePinnedProject(listener: () => void): () => void {
+  pinnedProjectListeners.add(listener);
+  return () => {
+    pinnedProjectListeners.delete(listener);
+  };
+}
+
+export function usePinnedProject(): PinnedProject | null {
+  return useSyncExternalStore(subscribePinnedProject, getPinnedProject, getPinnedProject);
+}
+
+export function requestComposerFocus(): void {
+  composerFocusPending = true;
+  composerFocusSeq += 1;
+  for (const listener of composerFocusListeners) {
+    listener();
+  }
+}
+
+export function consumeComposerFocusPending(): boolean {
+  if (!composerFocusPending) return false;
+  composerFocusPending = false;
+  return true;
+}
+
+function getComposerFocusSeq(): number {
+  return composerFocusSeq;
+}
+
+function subscribeComposerFocus(listener: () => void): () => void {
+  composerFocusListeners.add(listener);
+  return () => {
+    composerFocusListeners.delete(listener);
+  };
+}
+
+export function useComposerFocusSeq(): number {
+  return useSyncExternalStore(
+    subscribeComposerFocus,
+    getComposerFocusSeq,
+    getComposerFocusSeq,
+  );
+}
+
 export interface MemoryFactsCache {
   facts: MemoryFact[];
   edges: MemoryEdge[];
@@ -1225,6 +1394,11 @@ export function clearBotStore(): void {
   pendingChatSends = 0;
   wishDraftText = "";
   wishDraftImages = [];
+  replyTarget = null;
+  clearPinnedProjectTimer();
+  pinnedProject = null;
+  composerFocusSeq = 0;
+  composerFocusPending = false;
   memoryFactsCache = EMPTY_MEMORY_FACTS_CACHE;
   optimisticChatSeq = 0;
   pendingOptimisticChatMessages.clear();
@@ -1235,5 +1409,8 @@ export function clearBotStore(): void {
   chatSendListeners.clear();
   wishDraftListeners.clear();
   wishDraftImagesListeners.clear();
+  replyTargetListeners.clear();
+  pinnedProjectListeners.clear();
+  composerFocusListeners.clear();
   memoryFactsListeners.clear();
 }

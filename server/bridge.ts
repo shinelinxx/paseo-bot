@@ -126,8 +126,12 @@ export function extractBotRequestIds(text: string): string[] {
 
 export function stripBotRequestTags(text: string): string {
   return (text ?? "")
-    .replace(/\s*\[BOT-REQ:[A-Za-z0-9_-]{4,32}\]\s*/gi, " ")
+    // T-090 (ISS-015): Strip optional backtick wrappers around [BOT-REQ:...] so no empty "` `" or "（ ）" remains.
+    .replace(/\s*`?\s*\[BOT-REQ:[A-Za-z0-9_-]{4,32}\]\s*`?\s*/gi, " ")
+    .replace(/[（(]\s*(?:`\s*`)*\s*[）)]/gu, "")
+    .replace(/(^|\s)`\s+`(?=\s|[，。；：！？、）)]|$)/gu, "$1")
     .replace(/[ \t]{2,}/g, " ")
+    .replace(/[ \t]+([，。；：！？、）)])/gu, "$1")
     .trim();
 }
 
@@ -494,20 +498,23 @@ function degradeInternalLinksForPlainText(input: string): string {
     },
   );
 
-  // 3. Degrade file:// markdown links to clean basename/label, never leaking local paths.
-  text = text.replace(/\[([^\]]*)\]\((file:\/\/[^)]+)\)/gi, (_m, label: string, rawUrl: string) => {
-    const cleanLabel = label.replace(/[`*_]/g, "").trim();
-    const extractBasename = (s: string): string => {
-      const noHash = s.split("#")[0].split("?")[0].replace(/\/+$/, "");
-      const parts = noHash.split("/");
-      return (parts[parts.length - 1] || "").trim();
-    };
-    if (!cleanLabel || /^file:\/\//i.test(cleanLabel) || cleanLabel.startsWith("/") || cleanLabel.startsWith("~/")) {
-      const base = extractBasename(cleanLabel && !/^file:\/\//i.test(cleanLabel) ? cleanLabel : rawUrl);
-      return base || STRIPPED_INTERNAL_LINK_SENTINEL;
-    }
-    return cleanLabel.replace(/#L\d+(?:-L?\d+)?$/i, "");
-  });
+  // 3. Degrade file:// and bare POSIX path markdown links to clean basename/label, never leaking local paths.
+  text = text.replace(
+    /\[([^\]]*)\]\(((?:file:\/\/|\/(?:Users|home|tmp|var|opt|etc)\/)[^)]+)\)/gi,
+    (_m, label: string, rawUrl: string) => {
+      const cleanLabel = label.replace(/[`*_]/g, "").trim();
+      const extractBasename = (s: string): string => {
+        const noHash = s.split("#")[0].split("?")[0].replace(/:\d+(?:-\d+)?$/, "").replace(/\/+$/, "");
+        const parts = noHash.split("/");
+        return (parts[parts.length - 1] || "").trim();
+      };
+      if (!cleanLabel || /^file:\/\//i.test(cleanLabel) || cleanLabel.startsWith("/") || cleanLabel.startsWith("~/")) {
+        const base = extractBasename(cleanLabel && !/^file:\/\//i.test(cleanLabel) ? cleanLabel : rawUrl);
+        return base || STRIPPED_INTERNAL_LINK_SENTINEL;
+      }
+      return cleanLabel.replace(/(?:#L\d+(?:-L?\d+)?|:\d+(?:-\d+)?)$/i, "");
+    },
+  );
 
   // 4. Strip bare file:// URLs (replace with basename if a filename is present, else strip).
   text = text.replace(/file:\/\/[^\s)）\]】>，,。；;！!？?]+/gi, (rawUrl: string) => {
@@ -1200,6 +1207,8 @@ export class ChannelBridgeController {
   findDecisionCallback(opts: {
     code?: string;
     replyToExternalId?: string;
+    approvalId?: string;
+    agentId?: string;
     allowLatestDecisionOnly?: boolean;
     exactReplyMatchOnly?: boolean;
   }): PendingDecisionCallback | null {
@@ -1214,6 +1223,26 @@ export class ChannelBridgeController {
       return null;
     }
 
+    if (opts.approvalId) {
+      const cleanAid = opts.approvalId.trim();
+      for (const cb of this.decisionCallbacks.values()) {
+        if (cb.approvalId === cleanAid || cb.id === cleanAid) return cb;
+      }
+    }
+
+    if (opts.agentId) {
+      const cleanAgentId = opts.agentId.trim();
+      let matchedByAgent: PendingDecisionCallback | null = null;
+      for (const cb of this.decisionCallbacks.values()) {
+        if (cb.agentId !== cleanAgentId) continue;
+        if (opts.allowLatestDecisionOnly && cb.kind !== "decision") continue;
+        if (!matchedByAgent || cb.createdAt > matchedByAgent.createdAt) {
+          matchedByAgent = cb;
+        }
+      }
+      if (matchedByAgent) return matchedByAgent;
+    }
+
     if (opts.replyToExternalId) {
       const cleanRef = opts.replyToExternalId.trim();
       for (const cb of this.decisionCallbacks.values()) {
@@ -1223,6 +1252,10 @@ export class ChannelBridgeController {
       if (opts.exactReplyMatchOnly) {
         return null;
       }
+    }
+
+    if (opts.exactReplyMatchOnly) {
+      return null;
     }
 
     // Without explicit short code, return the most recent callback (filtered by kind if requested)

@@ -1,5 +1,5 @@
 import { useRpc, type PluginScreenProps } from "@getpaseo/plugin/client";
-import { Icon, ScrollView } from "@getpaseo/plugin/client/ui";
+import { copyText, Icon, ScrollView, useToast } from "@getpaseo/plugin/client/ui";
 import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import {
   ActivityIndicator,
@@ -18,7 +18,11 @@ import {
   type ApprovalItem,
   type ChatMessage,
 } from "../shared/contracts";
-import { ChatBubble, ThinkingDots } from "./ChatBubble";
+import {
+  ChatBubble,
+  ThinkingDots,
+  type BubbleContextMenuAnchor,
+} from "./ChatBubble";
 import type { TranslateFn } from "./ConsoleModals";
 import {
   formatStreamDividerTime,
@@ -31,10 +35,13 @@ import {
   isOptimisticChatMessage,
   optimisticMarkMessagesRead,
   prependChatHistoryPage,
+  requestComposerFocus,
+  setReplyTarget,
   useBotSelector,
   useChatHistoryBeforeId,
   useIsChatSending,
 } from "./store";
+import { mountWebEscapeListener, scrollWebElementIntoView } from "./web";
 
 type PluginTheme = PluginScreenProps["theme"];
 
@@ -142,6 +149,41 @@ const styles = StyleSheet.create({
     shadowRadius: 8,
     shadowOffset: { width: 0, height: 3 },
     elevation: 3,
+  },
+  contextMenuBackdrop: {
+    position: "absolute",
+    top: 0,
+    left: 0,
+    right: 0,
+    bottom: 0,
+    zIndex: 50,
+  },
+  contextMenuCard: {
+    position: "absolute",
+    width: 164,
+    zIndex: 55,
+    borderRadius: 14,
+    borderWidth: 1,
+    padding: 5,
+    gap: 2,
+    overflow: "hidden",
+    shadowColor: "#000",
+    shadowOpacity: 0.16,
+    shadowRadius: 14,
+    shadowOffset: { width: 0, height: 6 },
+    elevation: 10,
+  },
+  contextMenuItem: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 9,
+    paddingHorizontal: 11,
+    paddingVertical: 9,
+    borderRadius: 10,
+  },
+  contextMenuItemText: {
+    fontSize: 13.5,
+    fontWeight: "600",
   },
 });
 
@@ -253,6 +295,7 @@ export const ChatStream = memo(function ChatStream({
   t,
   onOpenAgent,
 }: ChatStreamProps) {
+  const toast = useToast();
   const markMessagesRead = useRpc(markMessagesReadRpc);
   const listChatMessages = useRpc(listChatMessagesRpc);
   const beforeId = useChatHistoryBeforeId();
@@ -267,8 +310,11 @@ export const ChatStream = memo(function ChatStream({
     approvals: s.approvals,
     unreadCount: s.unreadCount,
     userName: s.userName ?? "",
+    butlerName: s.butlerName ?? "Paseo Bot",
   }));
 
+  const containerRef = useRef<View>(null);
+  const containerSizeRef = useRef({ width: 360, height: 500 });
   const scrollRef = useRef<NativeScrollView>(null);
   const nearBottomRef = useRef(true);
   const initialScrolledRef = useRef(false);
@@ -280,6 +326,8 @@ export const ChatStream = memo(function ChatStream({
   const optimisticSendsRef = useRef(new Set<string>());
   const localScrollPendingRef = useRef(false);
   const lastMarkedReadSigRef = useRef<string>("");
+  const entryOffsetsRef = useRef<Map<string, number>>(new Map());
+  const highlightTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const scrollMetricsRef = useRef({
     contentHeight: 0,
     layoutHeight: 0,
@@ -288,14 +336,139 @@ export const ChatStream = memo(function ChatStream({
 
   const [historyStatus, setHistoryStatus] = useState<"idle" | "loading" | "error">("idle");
   const [showScrollDown, setShowScrollDown] = useState(false);
+  const [highlightedId, setHighlightedId] = useState<string | null>(null);
+  const [contextMenu, setContextMenu] = useState<{
+    message: ChatMessage;
+    x: number;
+    y: number;
+  } | null>(null);
+
+  useEffect(() => {
+    if (!contextMenu) return;
+    return mountWebEscapeListener(() => setContextMenu(null));
+  }, [contextMenu]);
   useEffect(() => () => {
     historyRequestRef.current = null;
+    if (highlightTimerRef.current) {
+      clearTimeout(highlightTimerRef.current);
+      highlightTimerRef.current = null;
+    }
   }, []);
 
   const effectiveMessages = useMemo(() => {
     if (slice.messages.length > 0) return slice.messages;
     return buildFallbackWelcomeMessages(slice.userName, t);
   }, [slice.messages, slice.userName, t]);
+
+  const messageById = useMemo(() => {
+    const map = new Map<string, ChatMessage>();
+    for (const msg of effectiveMessages) {
+      map.set(msg.id, msg);
+    }
+    return map;
+  }, [effectiveMessages]);
+
+  const handleQuoteMessage = useCallback((msg: ChatMessage) => {
+    setReplyTarget(msg);
+    requestComposerFocus();
+  }, []);
+
+  const handleOpenContextMenu = useCallback(
+    (message: ChatMessage, anchor: BubbleContextMenuAnchor) => {
+      const hasText = message.text.trim().length > 0;
+      const menuW = 164;
+      const menuH = hasText ? 90 : 48;
+      const pad = 12;
+
+      const placeMenu = (originX: number, originY: number, containerW: number, containerH: number) => {
+        const rawX =
+          typeof anchor.pageX === "number"
+            ? anchor.pageX - originX
+            : containerW / 2;
+        const rawY =
+          typeof anchor.pageY === "number"
+            ? anchor.pageY - originY
+            : containerH / 2;
+        const targetX = anchor.isRightClick ? rawX : rawX - menuW / 2;
+        const targetY = anchor.isRightClick
+          ? rawY
+          : rawY - menuH - 18 >= pad
+            ? rawY - menuH - 18
+            : rawY + 14;
+        const clampedX = Math.max(pad, Math.min(targetX, Math.max(pad, containerW - menuW - pad)));
+        const clampedY = Math.max(pad, Math.min(targetY, Math.max(pad, containerH - menuH - pad)));
+        setContextMenu({ message, x: Math.round(clampedX), y: Math.round(clampedY) });
+      };
+
+      if (Platform.OS === "web") {
+        const node = containerRef.current as unknown as {
+          getBoundingClientRect?(): { left: number; top: number; width: number; height: number };
+        } | null;
+        const rect = node?.getBoundingClientRect?.();
+        if (rect && rect.width > 0 && rect.height > 0) {
+          placeMenu(rect.left, rect.top, rect.width, rect.height);
+          return;
+        }
+        placeMenu(0, 0, containerSizeRef.current.width, containerSizeRef.current.height);
+        return;
+      }
+
+      const measurable = containerRef.current as unknown as {
+        measureInWindow?(cb: (x: number, y: number, w: number, h: number) => void): void;
+      } | null;
+      if (measurable && typeof measurable.measureInWindow === "function") {
+        measurable.measureInWindow((cx, cy, cw, ch) => {
+          const w = cw > 0 ? cw : containerSizeRef.current.width;
+          const h = ch > 0 ? ch : containerSizeRef.current.height;
+          placeMenu(Number.isFinite(cx) ? cx : 0, Number.isFinite(cy) ? cy : 0, w, h);
+        });
+      } else {
+        placeMenu(0, 0, containerSizeRef.current.width, containerSizeRef.current.height);
+      }
+    },
+    [],
+  );
+
+  const handleCopyFromMenu = useCallback(
+    (msg: ChatMessage) => {
+      setContextMenu(null);
+      if (!msg.text.trim()) return;
+      void copyText(msg.text)
+        .then(() => toast.show(t("copiedToast"), { variant: "success" }))
+        .catch(() => undefined);
+    },
+    [t, toast],
+  );
+
+  const handleJumpToMessage = useCallback(
+    (targetId: string) => {
+      if (!messageById.has(targetId)) {
+        toast.show(t("quoteTargetNotLoaded"), { variant: "info" });
+        return;
+      }
+      let scrolled = false;
+      if (Platform.OS === "web") {
+        scrolled = scrollWebElementIntoView(`${STREAM_ENTRY_ID_PREFIX}${targetId}`);
+      } else {
+        const y = entryOffsetsRef.current.get(targetId);
+        if (typeof y === "number") {
+          scrollRef.current?.scrollTo({ y: Math.max(0, y - 24), animated: true });
+          scrolled = true;
+        }
+      }
+      if (!scrolled) {
+        toast.show(t("quoteTargetNotLoaded"), { variant: "info" });
+        return;
+      }
+      setHighlightedId(targetId);
+      if (highlightTimerRef.current) clearTimeout(highlightTimerRef.current);
+      highlightTimerRef.current = setTimeout(() => {
+        highlightTimerRef.current = null;
+        setHighlightedId(null);
+      }, 1400);
+    },
+    [messageById, t, toast],
+  );
 
   const { streamMessages, allApprovalRefs, pendingAckIds, channelLabels } = useMemo(() => {
     const approvalRefs = new Set<string>();
@@ -511,6 +684,7 @@ export const ChatStream = memo(function ChatStream({
 
   const handleScroll = useCallback(
     (e: NativeSyntheticEvent<NativeScrollEvent>) => {
+      setContextMenu((prev) => (prev ? null : prev));
       const ne = e.nativeEvent;
       const previousOffset = scrollMetricsRef.current.offsetY;
       scrollMetricsRef.current = {
@@ -547,7 +721,16 @@ export const ChatStream = memo(function ChatStream({
   const horizontalPad = compact ? 14 : 20;
 
   return (
-    <View style={styles.container}>
+    <View
+      ref={containerRef}
+      onLayout={(e) => {
+        const { width, height } = e.nativeEvent.layout;
+        if (width > 0 && height > 0) {
+          containerSizeRef.current = { width, height };
+        }
+      }}
+      style={styles.container}
+    >
       <ScrollView
         ref={scrollRef}
         style={styles.scroll}
@@ -602,7 +785,18 @@ export const ChatStream = memo(function ChatStream({
         </View>
 
         {entries.map((entry) => (
-          <View key={entry.key} nativeID={`${STREAM_ENTRY_ID_PREFIX}${entry.key}`} style={{ marginTop: entry.topSpacing }}>
+          <View
+            key={entry.key}
+            nativeID={`${STREAM_ENTRY_ID_PREFIX}${entry.key}`}
+            onLayout={
+              Platform.OS === "web"
+                ? undefined
+                : (e) => {
+                    entryOffsetsRef.current.set(entry.key, e.nativeEvent.layout.y);
+                  }
+            }
+            style={{ marginTop: entry.topSpacing }}
+          >
             {entry.dividerLabel ? (
               <View style={styles.dividerWrap}>
                 <Text
@@ -641,15 +835,26 @@ export const ChatStream = memo(function ChatStream({
                 theme={theme}
                 t={t}
                 onOpenAgent={onOpenAgent}
+                onQuote={() => handleQuoteMessage(entry.message!)}
               />
             ) : entry.message ? (
               <ChatBubble
                 message={entry.message}
+                quotedMessage={
+                  entry.message.replyToMessageId
+                    ? messageById.get(entry.message.replyToMessageId)
+                    : undefined
+                }
+                butlerName={slice.butlerName}
+                highlighted={highlightedId === entry.message.id}
                 isLastInGroup={entry.isLastInGroup}
                 isPendingAck={entry.isPendingAck}
                 theme={theme}
                 t={t}
                 onOpenAgent={onOpenAgent}
+                onQuote={handleQuoteMessage}
+                onJumpToMessage={handleJumpToMessage}
+                onOpenContextMenu={handleOpenContextMenu}
               />
             ) : null}
           </View>
@@ -690,6 +895,60 @@ export const ChatStream = memo(function ChatStream({
             <Icon name="ArrowDown" size={16} color={theme.colors.foreground} />
           </Pressable>
         </View>
+      ) : null}
+
+      {contextMenu ? (
+        <>
+          <Pressable
+            accessibilityRole="button"
+            onPress={() => setContextMenu(null)}
+            style={styles.contextMenuBackdrop}
+          />
+          <View
+            style={[
+              styles.contextMenuCard,
+              {
+                left: contextMenu.x,
+                top: contextMenu.y,
+                borderColor: theme.colors.border,
+                backgroundColor: theme.colors.surface1,
+              },
+            ]}
+          >
+            <Pressable
+              accessibilityRole="button"
+              onPress={() => {
+                const target = contextMenu.message;
+                setContextMenu(null);
+                handleQuoteMessage(target);
+              }}
+              style={({ pressed }) => [
+                styles.contextMenuItem,
+                { backgroundColor: pressed ? theme.colors.surface2 : "transparent" },
+              ]}
+            >
+              <Icon name="Reply" size={14} color={theme.colors.accent} />
+              <Text style={[styles.contextMenuItemText, { color: theme.colors.foreground }]}>
+                {t("bubbleMenuQuote")}
+              </Text>
+            </Pressable>
+            {contextMenu.message.text.trim().length > 0 ? (
+              <Pressable
+                accessibilityRole="button"
+                onPress={() => handleCopyFromMenu(contextMenu.message)}
+                style={({ pressed }) => [
+                  styles.contextMenuItem,
+                  { backgroundColor: pressed ? theme.colors.surface2 : "transparent" },
+                ]}
+              >
+                <Icon name="Copy" size={14} color={theme.colors.foregroundMuted} />
+                <Text style={[styles.contextMenuItemText, { color: theme.colors.foreground }]}>
+                  {t("bubbleMenuCopy")}
+                </Text>
+              </Pressable>
+            ) : null}
+          </View>
+        </>
       ) : null}
     </View>
   );

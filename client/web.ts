@@ -9,6 +9,13 @@ interface WebEvent {
   stopPropagation(): void;
   clipboardData?: WebDataTransfer | null;
   dataTransfer?: WebDataTransfer | null;
+  key?: string;
+  code?: string;
+  metaKey?: boolean;
+  ctrlKey?: boolean;
+  shiftKey?: boolean;
+  altKey?: boolean;
+  isComposing?: boolean;
 }
 
 interface WebFile {
@@ -59,6 +66,9 @@ interface WebElement {
   appendChild?(child: WebElement): WebElement;
   remove?(): void;
   click?(): void;
+  focus?(): void;
+  setSelectionRange?(start: number, end: number): void;
+  scrollIntoView?(options?: { behavior?: string; block?: string }): void;
   getBoundingClientRect?(): { width: number; height: number };
   addEventListener?(type: string, listener: WebListener, opts?: WebListenerOpts): void;
   removeEventListener?(type: string, listener: WebListener, opts?: WebListenerOpts): void;
@@ -87,10 +97,63 @@ interface WebFileReader {
   readAsDataURL(file: WebFile): void;
 }
 
+interface WebNavigator {
+  platform?: string;
+  userAgent?: string;
+}
+
+interface WebSpeechRecognitionAlternative {
+  transcript?: string;
+}
+
+interface WebSpeechRecognitionResult {
+  isFinal?: boolean;
+  length: number;
+  [index: number]: WebSpeechRecognitionAlternative | undefined;
+}
+
+interface WebSpeechRecognitionEvent {
+  results?: ArrayLike<WebSpeechRecognitionResult>;
+}
+
+interface WebSpeechRecognitionErrorEvent {
+  error?: string;
+}
+
+interface WebSpeechRecognition {
+  lang: string;
+  continuous: boolean;
+  interimResults: boolean;
+  onresult: ((ev: WebSpeechRecognitionEvent) => void) | null;
+  onerror: ((ev: WebSpeechRecognitionErrorEvent) => void) | null;
+  onend: (() => void) | null;
+  start(): void;
+  stop(): void;
+  abort(): void;
+}
+
+type WebSpeechRecognitionCtor = new () => WebSpeechRecognition;
+
+interface WebSelection {
+  toString(): string;
+}
+
+interface WebWindow {
+  addEventListener?(type: string, listener: WebListener, opts?: WebListenerOpts): void;
+  removeEventListener?(type: string, listener: WebListener, opts?: WebListenerOpts): void;
+  getSelection?(): WebSelection | null;
+  SpeechRecognition?: WebSpeechRecognitionCtor;
+  webkitSpeechRecognition?: WebSpeechRecognitionCtor;
+}
+
 interface WebGlobal {
   document?: WebDocument;
+  window?: WebWindow;
+  navigator?: WebNavigator;
   FileReader?: new () => WebFileReader;
   Image?: new () => WebImageElement;
+  SpeechRecognition?: WebSpeechRecognitionCtor;
+  webkitSpeechRecognition?: WebSpeechRecognitionCtor;
 }
 
 export interface PastedImageItem {
@@ -169,6 +232,236 @@ export function isWebImageInputSupported(): boolean {
   return Boolean(g?.document && typeof g.FileReader === "function");
 }
 
+export function isMacWebPlatform(): boolean {
+  const g = getWebGlobal();
+  const hint = `${g?.navigator?.platform ?? ""} ${g?.navigator?.userAgent ?? ""}`;
+  return /mac|iphone|ipad/i.test(hint);
+}
+
+/**
+ * Focuses the Web composer `<textarea>` and moves the caret to the end.
+ * Safe no-op on native platforms.
+ */
+export function focusWebComposerInput(
+  inputCandidate: unknown,
+  shellCandidate?: unknown,
+): boolean {
+  if (Platform.OS !== "web") return false;
+  const textarea = resolveComposerTextarea(inputCandidate, shellCandidate);
+  if (!textarea || typeof textarea.focus !== "function") return false;
+  textarea.focus();
+  const len = textarea.value?.length ?? 0;
+  if (len > 0 && typeof textarea.setSelectionRange === "function") {
+    try {
+      textarea.setSelectionRange(len, len);
+    } catch {
+      // Ignore selection range errors on unsupported inputs
+    }
+  }
+  return true;
+}
+
+/**
+ * Smoothly scrolls an element with the given DOM id into view on Web.
+ * Returns true if found.
+ */
+export function scrollWebElementIntoView(elementId: string): boolean {
+  const doc = getWebGlobal()?.document;
+  if (!doc) return false;
+  const el = doc.getElementById(elementId);
+  if (!el || typeof el.scrollIntoView !== "function") return false;
+  el.scrollIntoView({ behavior: "smooth", block: "center" });
+  return true;
+}
+
+/**
+ * Registers the global shortcut Cmd+Shift+B (macOS) / Ctrl+Shift+B (other) on Web/Electron.
+ * Safe no-op on native platforms.
+ */
+export function mountGlobalBotShortcut(onTrigger: () => void): () => void {
+  const g = getWebGlobal();
+  const target = g?.window ?? g?.document;
+  if (!g || !target?.addEventListener) return () => {};
+  const mac = isMacWebPlatform();
+
+  const onKeyDown: WebListener = (ev) => {
+    if (ev.isComposing || ev.altKey || !ev.shiftKey) return;
+    const keyMatch = (ev.key || "").toLowerCase() === "b" || ev.code === "KeyB";
+    if (!keyMatch) return;
+    const modMatch = mac ? Boolean(ev.metaKey && !ev.ctrlKey) : Boolean(ev.ctrlKey && !ev.metaKey);
+    if (!modMatch) return;
+    ev.preventDefault();
+    ev.stopPropagation();
+    onTrigger();
+  };
+
+  target.addEventListener("keydown", onKeyDown, true);
+  return () => {
+    target.removeEventListener?.("keydown", onKeyDown, true);
+  };
+}
+
+/**
+ * Returns true if the user currently has non-empty text highlighted on Web.
+ */
+export function hasWebTextSelection(): boolean {
+  const g = getWebGlobal();
+  if (!g) return false;
+  const text = g.window?.getSelection?.()?.toString() ?? "";
+  return text.trim().length > 0;
+}
+
+/**
+ * Listens for Escape keydown on Web while a transient overlay/menu is open.
+ */
+export function mountWebEscapeListener(onEscape: () => void): () => void {
+  const g = getWebGlobal();
+  const target = g?.window ?? g?.document;
+  if (!g || !target?.addEventListener) return () => {};
+  const onKeyDown: WebListener = (ev) => {
+    if (ev.key === "Escape") {
+      ev.preventDefault();
+      onEscape();
+    }
+  };
+  target.addEventListener("keydown", onKeyDown, true);
+  return () => {
+    target.removeEventListener?.("keydown", onKeyDown, true);
+  };
+}
+
+function getSpeechRecognitionCtor(): WebSpeechRecognitionCtor | null {
+  const g = getWebGlobal();
+  if (!g) return null;
+  return (
+    g.SpeechRecognition ??
+    g.webkitSpeechRecognition ??
+    g.window?.SpeechRecognition ??
+    g.window?.webkitSpeechRecognition ??
+    null
+  );
+}
+
+export function isWebSpeechRecognitionSupported(): boolean {
+  return getSpeechRecognitionCtor() !== null;
+}
+
+export type SpeechDictationError =
+  | "not_supported"
+  | "permission_denied"
+  | "no_mic"
+  | "no_speech"
+  | "failed";
+
+export interface SpeechDictationHandle {
+  stop(): void;
+  abort(): void;
+}
+
+export interface StartSpeechDictationOptions {
+  lang: string;
+  onTranscript: (finalText: string, interimText: string) => void;
+  onEnd: () => void;
+  onError: (reason: SpeechDictationError) => void;
+}
+
+/**
+ * Starts real-time Web Speech API dictation on supported desktop/web browsers.
+ * Returns null on native platforms or unsupported browsers.
+ */
+export function startWebSpeechDictation(
+  options: StartSpeechDictationOptions,
+): SpeechDictationHandle | null {
+  const Ctor = getSpeechRecognitionCtor();
+  if (!Ctor) {
+    options.onError("not_supported");
+    return null;
+  }
+
+  let recognition: WebSpeechRecognition;
+  try {
+    recognition = new Ctor();
+  } catch {
+    options.onError("not_supported");
+    return null;
+  }
+
+  let ended = false;
+  let aborted = false;
+  const notifyEnd = () => {
+    if (ended) return;
+    ended = true;
+    options.onEnd();
+  };
+
+  recognition.lang = options.lang;
+  recognition.continuous = true;
+  recognition.interimResults = true;
+
+  recognition.onresult = (ev) => {
+    if (aborted || !ev.results) return;
+    let finalText = "";
+    let interimText = "";
+    for (let i = 0; i < ev.results.length; i += 1) {
+      const res = ev.results[i];
+      const alt = res?.[0]?.transcript ?? "";
+      if (!alt) continue;
+      if (res.isFinal) {
+        finalText += alt;
+      } else {
+        interimText += alt;
+      }
+    }
+    options.onTranscript(finalText, interimText);
+  };
+
+  recognition.onerror = (ev) => {
+    if (aborted) return;
+    const code = (ev.error || "").toLowerCase();
+    if (code === "aborted") return;
+    if (code === "not-allowed" || code === "service-not-allowed") {
+      options.onError("permission_denied");
+    } else if (code === "audio-capture") {
+      options.onError("no_mic");
+    } else if (code === "no-speech") {
+      options.onError("no_speech");
+    } else {
+      options.onError("failed");
+    }
+  };
+
+  recognition.onend = () => {
+    notifyEnd();
+  };
+
+  try {
+    recognition.start();
+  } catch {
+    options.onError("failed");
+    notifyEnd();
+    return null;
+  }
+
+  return {
+    stop() {
+      try {
+        recognition.stop();
+      } catch {
+        notifyEnd();
+      }
+    },
+    abort() {
+      aborted = true;
+      try {
+        recognition.abort();
+      } catch {
+        // Ignore abort errors during cleanup
+      }
+      notifyEnd();
+    },
+  };
+}
+
 /**
  * Injects a one-time reset stylesheet on Web so browser/host global `:focus` /
  * `:focus-visible` rules never draw a rectangular focus outline inside the rounded composer pill.
@@ -208,8 +501,8 @@ export function prepareWebComposerInput(
   if (textarea.getAttribute?.(COMPOSER_INPUT_ATTR) !== "1") {
     textarea.setAttribute?.(COMPOSER_INPUT_ATTR, "1");
   }
-  if (textarea.getAttribute?.("rows") !== "1") {
-    textarea.setAttribute?.("rows", "1");
+  if (textarea.getAttribute?.("rows") !== "2") {
+    textarea.setAttribute?.("rows", "2");
   }
   if (textarea.style) {
     Object.assign(textarea.style, {
@@ -242,6 +535,7 @@ export function syncWebTextareaHeight(
   const currentText = typeof textHint === "string" ? textHint : (textarea.value ?? "");
   if (currentText.length === 0) {
     if (textarea.style) {
+      textarea.style.minHeight = `${minHeight}px`;
       textarea.style.height = `${minHeight}px`;
       textarea.style.overflowY = "hidden";
     }
@@ -249,8 +543,10 @@ export function syncWebTextareaHeight(
   }
 
   const prevScrollTop = textarea.scrollTop;
+  const prevMinHeight = textarea.style?.minHeight ?? "";
   if (textarea.style) {
     textarea.style.overflowY = "hidden";
+    textarea.style.minHeight = "0px";
     textarea.style.height = "0px";
   }
   const rawScrollH =
@@ -261,6 +557,7 @@ export function syncWebTextareaHeight(
   const shouldScroll = rawScrollH > maxHeight + 1;
 
   if (textarea.style) {
+    textarea.style.minHeight = prevMinHeight || `${minHeight}px`;
     textarea.style.height = `${nextHeight}px`;
     textarea.style.overflowY = shouldScroll ? "auto" : "hidden";
   }

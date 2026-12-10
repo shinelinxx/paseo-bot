@@ -4,10 +4,13 @@ import {
   useTranslation,
   type PluginScreenProps,
 } from "@getpaseo/plugin/client";
-import { useToast } from "@getpaseo/plugin/client/ui";
+import { Icon, useToast } from "@getpaseo/plugin/client/ui";
 import { memo, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
+  AccessibilityInfo,
   ActivityIndicator,
+  Animated,
+  Easing,
   Keyboard,
   Platform,
   Pressable,
@@ -20,6 +23,8 @@ import {
   getBotSnapshotRpc,
   listModelsRpc,
   type CatalogProvider,
+  type DelegatedWorker,
+  type KnownWorkspace,
   type NativeScheduleItem,
   type TriggerSpec,
 } from "../shared/contracts";
@@ -33,11 +38,17 @@ import {
   ModelPickerModal,
   type TranslateFn,
 } from "./ConsoleModals";
-import type { RelativeTimeLabels } from "./helpers";
+import {
+  formatElapsedDuration,
+  resolveWorkspaceLabel,
+  type RelativeTimeLabels,
+} from "./helpers";
 import { messages } from "./i18n";
 import { ManagementDrawer } from "./ManagementDrawer";
 import {
   consumeRequestedDrawerSection,
+  requestComposerFocus,
+  setPinnedProject,
   setSelectedConsoleProvider,
   useBotSelector,
   useFullBotSync,
@@ -97,10 +108,7 @@ const styles = StyleSheet.create({
     flexShrink: 0,
   },
   circleBtnCompact: { width: 34, height: 34 },
-  headerSpacer: {
-    width: 38,
-    flexShrink: 0,
-  },
+  headerSpacer: { width: 38, flexShrink: 0 },
   headerSpacerCompact: { width: 34 },
   linesBox: { width: 16, height: 12, justifyContent: "center", gap: 4 },
   topBarRow: { flexDirection: "row", alignItems: "center", gap: 2.5 },
@@ -116,6 +124,367 @@ const styles = StyleSheet.create({
     gap: 4,
   },
   identityName: { flexShrink: 1, fontSize: 13, fontWeight: "700" },
+  runningBannerWrap: {
+    flexShrink: 0,
+    zIndex: 12,
+    paddingHorizontal: 14,
+    paddingTop: 6,
+    paddingBottom: 2,
+    alignItems: "center",
+  },
+  runningBannerInner: {
+    width: "100%",
+    maxWidth: 720,
+    alignItems: "center",
+    gap: 6,
+  },
+  runningPill: {
+    flexDirection: "row",
+    alignItems: "center",
+    maxWidth: "100%",
+    borderRadius: 999,
+    borderWidth: 1,
+    paddingLeft: 10,
+    paddingRight: 6,
+    paddingVertical: 4,
+    gap: 7,
+  },
+  runningPillMain: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 6,
+    flexShrink: 1,
+    minWidth: 0,
+    paddingVertical: 1,
+  },
+  runningPulseDot: {
+    width: 6.5,
+    height: 6.5,
+    borderRadius: 999,
+    flexShrink: 0,
+  },
+  runningPillText: {
+    fontSize: 12,
+    fontWeight: "600",
+    flexShrink: 1,
+  },
+  runningMoreBadge: {
+    fontSize: 11,
+    fontWeight: "700",
+    paddingHorizontal: 6,
+    paddingVertical: 1,
+    borderRadius: 999,
+    overflow: "hidden",
+  },
+  runningPillDivider: {
+    width: StyleSheet.hairlineWidth,
+    height: 12,
+    flexShrink: 0,
+  },
+  runningActionChip: {
+    paddingHorizontal: 8,
+    paddingVertical: 2,
+    borderRadius: 999,
+    flexShrink: 0,
+  },
+  runningActionChipText: {
+    fontSize: 11.5,
+    fontWeight: "600",
+  },
+  runningDropdown: {
+    width: "100%",
+    maxWidth: 420,
+    borderRadius: 14,
+    borderWidth: 1,
+    padding: 6,
+    gap: 4,
+    shadowColor: "#000",
+    shadowOpacity: 0.1,
+    shadowRadius: 10,
+    shadowOffset: { width: 0, height: 4 },
+    elevation: 4,
+  },
+  runningDropdownRow: {
+    flexDirection: "row",
+    alignItems: "center",
+    justifyContent: "space-between",
+    gap: 8,
+    paddingHorizontal: 8,
+    paddingVertical: 6,
+    borderRadius: 10,
+  },
+  runningDropdownLeft: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 6,
+    flex: 1,
+    minWidth: 0,
+  },
+  runningDropdownActions: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 4,
+    flexShrink: 0,
+  },
+});
+
+interface MotionQuery {
+  matches: boolean;
+  addEventListener?(type: "change", listener: (value: MotionQuery) => void): void;
+  removeEventListener?(type: "change", listener: (value: MotionQuery) => void): void;
+}
+
+const RunningPulseDot = memo(function RunningPulseDot({ color }: { color: string }) {
+  const [opacity] = useState(() => new Animated.Value(0.7));
+  const [reduceMotion, setReduceMotion] = useState(true);
+
+  useEffect(() => {
+    if (Platform.OS === "web") {
+      const host = globalThis as typeof globalThis & { matchMedia?(query: string): MotionQuery };
+      const preference = host.matchMedia?.("(prefers-reduced-motion: reduce)");
+      if (!preference) return;
+      const update = (value: MotionQuery) => setReduceMotion(value.matches);
+      update(preference);
+      preference.addEventListener?.("change", update);
+      return () => preference.removeEventListener?.("change", update);
+    }
+
+    let active = true;
+    let received = false;
+    const sub = AccessibilityInfo.addEventListener("reduceMotionChanged", (v) => {
+      received = true;
+      setReduceMotion(v);
+    });
+    void AccessibilityInfo.isReduceMotionEnabled()
+      .then((v) => {
+        if (active && !received) setReduceMotion(v);
+      })
+      .catch(() => undefined);
+    return () => {
+      active = false;
+      sub.remove();
+    };
+  }, []);
+
+  useEffect(() => {
+    if (reduceMotion) return;
+    const opts = {
+      duration: 1200,
+      easing: Easing.inOut(Easing.sin),
+      useNativeDriver: Platform.OS !== "web",
+      isInteraction: false,
+    };
+    const loop = Animated.loop(
+      Animated.sequence([
+        Animated.timing(opacity, { ...opts, toValue: 0.35 }),
+        Animated.timing(opacity, { ...opts, toValue: 0.95 }),
+      ]),
+    );
+    loop.start();
+    return () => {
+      loop.stop();
+      opacity.setValue(0.7);
+    };
+  }, [opacity, reduceMotion]);
+
+  return (
+    <Animated.View
+      style={[
+        styles.runningPulseDot,
+        { backgroundColor: color, opacity: reduceMotion ? 0.72 : opacity },
+      ]}
+    />
+  );
+});
+
+const RunningWorkersBanner = memo(function RunningWorkersBanner({
+  workers,
+  knownWorkspaces,
+  theme,
+  t,
+  onOpenAgent,
+}: {
+  workers: readonly DelegatedWorker[];
+  knownWorkspaces: readonly KnownWorkspace[];
+  theme: PluginTheme;
+  t: TranslateFn;
+  onOpenAgent: (agentId: string) => void;
+}) {
+  const [expanded, setExpanded] = useState(false);
+  const [nowMs, setNowMs] = useState(() => Date.now());
+
+  useEffect(() => {
+    if (workers.length === 0) {
+      setExpanded(false);
+      return;
+    }
+    const timer = setInterval(() => setNowMs(Date.now()), 15_000);
+    return () => clearInterval(timer);
+  }, [workers.length]);
+
+  if (workers.length === 0) return null;
+
+  const primary = workers[0];
+  const primaryLabel = resolveWorkspaceLabel(primary.cwd, knownWorkspaces, primary.title);
+  const primaryElapsed = formatElapsedDuration(primary.updatedAt || primary.createdAt, nowMs);
+  const extraCount = workers.length - 1;
+
+  const handlePinProject = (cwd: string, label: string) => {
+    setPinnedProject({ cwd, label });
+    setExpanded(false);
+    requestComposerFocus();
+  };
+
+  return (
+    <View style={styles.runningBannerWrap}>
+      <View style={styles.runningBannerInner}>
+        <View
+          style={[
+            styles.runningPill,
+            {
+              borderColor: theme.colors.border,
+              backgroundColor: theme.colors.surface1,
+            },
+          ]}
+        >
+          <Pressable
+            accessibilityRole="button"
+            accessibilityLabel={
+              extraCount > 0 ? t("runningBannerToggleA11y") : t("runningBannerOpenSession")
+            }
+            onPress={() => {
+              if (extraCount > 0) {
+                setExpanded((v) => !v);
+              } else {
+                onOpenAgent(primary.agentId);
+              }
+            }}
+            style={styles.runningPillMain}
+          >
+            <RunningPulseDot color={theme.colors.accent} />
+            <Text
+              numberOfLines={1}
+              style={[styles.runningPillText, { color: theme.colors.foreground }]}
+            >
+              {primaryElapsed
+                ? t("runningBannerSingle", { project: primaryLabel, elapsed: primaryElapsed })
+                : t("runningBannerSingleNoElapsed", { project: primaryLabel })}
+            </Text>
+            {extraCount > 0 ? (
+              <>
+                <Text
+                  style={[
+                    styles.runningMoreBadge,
+                    {
+                      color: theme.colors.accent,
+                      backgroundColor: theme.colors.surface2,
+                    },
+                  ]}
+                >
+                  {t("runningBannerMore", { count: extraCount })}
+                </Text>
+                <Icon
+                  name={expanded ? "ChevronUp" : "ChevronDown"}
+                  size={12}
+                  color={theme.colors.foregroundMuted}
+                />
+              </>
+            ) : null}
+          </Pressable>
+
+          {extraCount === 0 ? (
+            <>
+              <View
+                style={[styles.runningPillDivider, { backgroundColor: theme.colors.border }]}
+              />
+              <Pressable
+                accessibilityRole="button"
+                onPress={() => handlePinProject(primary.cwd, primaryLabel)}
+                style={({ pressed }) => [
+                  styles.runningActionChip,
+                  {
+                    backgroundColor: pressed ? theme.colors.surface2 : "transparent",
+                  },
+                ]}
+              >
+                <Text style={[styles.runningActionChipText, { color: theme.colors.accent }]}>
+                  {t("runningBannerPinFollowUp")}
+                </Text>
+              </Pressable>
+            </>
+          ) : null}
+        </View>
+
+        {extraCount > 0 && expanded ? (
+          <View
+            style={[
+              styles.runningDropdown,
+              {
+                borderColor: theme.colors.border,
+                backgroundColor: theme.colors.surface1,
+              },
+            ]}
+          >
+            {workers.map((w) => {
+              const label = resolveWorkspaceLabel(w.cwd, knownWorkspaces, w.title);
+              const elapsed = formatElapsedDuration(w.updatedAt || w.createdAt, nowMs);
+              return (
+                <View key={w.id} style={styles.runningDropdownRow}>
+                  <View style={styles.runningDropdownLeft}>
+                    <RunningPulseDot color={theme.colors.accent} />
+                    <Text
+                      numberOfLines={1}
+                      style={[styles.runningPillText, { color: theme.colors.foreground }]}
+                    >
+                      {elapsed
+                        ? t("runningBannerSingle", { project: label, elapsed })
+                        : t("runningBannerSingleNoElapsed", { project: label })}
+                    </Text>
+                  </View>
+                  <View style={styles.runningDropdownActions}>
+                    <Pressable
+                      accessibilityRole="button"
+                      onPress={() => {
+                        setExpanded(false);
+                        onOpenAgent(w.agentId);
+                      }}
+                      style={[
+                        styles.runningActionChip,
+                        { backgroundColor: theme.colors.surface2 },
+                      ]}
+                    >
+                      <Text
+                        style={[
+                          styles.runningActionChipText,
+                          { color: theme.colors.foreground },
+                        ]}
+                      >
+                        {t("runningBannerOpenSession")}
+                      </Text>
+                    </Pressable>
+                    <Pressable
+                      accessibilityRole="button"
+                      onPress={() => handlePinProject(w.cwd, label)}
+                      style={[
+                        styles.runningActionChip,
+                        { backgroundColor: theme.colors.surface2 },
+                      ]}
+                    >
+                      <Text
+                        style={[styles.runningActionChipText, { color: theme.colors.accent }]}
+                      >
+                        {t("runningBannerPinFollowUp")}
+                      </Text>
+                    </Pressable>
+                  </View>
+                </View>
+              );
+            })}
+          </View>
+        ) : null}
+      </View>
+    </View>
+  );
 });
 
 function mapParamToSection(drawer?: string, tab?: string): ManagementDrawerSection | null {
@@ -231,10 +600,7 @@ const TopFloatingHeader = memo(function TopFloatingHeader({
           </Text>
         </Pressable>
 
-        <View
-          pointerEvents="none"
-          style={[styles.headerSpacer, compact && styles.headerSpacerCompact]}
-        />
+        <View style={[styles.headerSpacer, compact && styles.headerSpacerCompact]} />
       </View>
     </View>
   );
@@ -348,8 +714,14 @@ export function BotConsoleScreen({ theme, layout, params, navigation }: PluginSc
       nativeSchedules: s.nativeSchedules ?? [],
       memoryContent: s.memoryContent,
       knownWorkspaces: s.knownWorkspaces ?? [],
+      workers: s.workers,
     };
   });
+
+  const runningWorkers = useMemo(
+    () => slice.workers.filter((w) => w.status === "running"),
+    [slice.workers],
+  );
 
   const [drawerOpen, setDrawerOpen] = useState(false);
   const [drawerMounted, setDrawerMounted] = useState(false);
@@ -459,6 +831,14 @@ export function BotConsoleScreen({ theme, layout, params, navigation }: PluginSc
           setDrawerMounted(true);
           setDrawerOpen(true);
         }}
+      />
+
+      <RunningWorkersBanner
+        workers={runningWorkers}
+        knownWorkspaces={slice.knownWorkspaces}
+        theme={theme}
+        t={t}
+        onOpenAgent={openAgentSession}
       />
 
       {snapshotStatus === "ready" ? (

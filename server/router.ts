@@ -22,25 +22,83 @@ export { truncateSafeMarkdown };
 
 export const PROACTIVE_FULL_MAX_CHARS = 1600;
 
+const BARE_POSIX_LINK_RE =
+  /\[([^\]\n]{1,80})\]\((\/(?:Users|home|tmp|var|opt|etc)\/[^\s)]+)\)/g;
+
 /**
- * T-073: Format proactive / guard / delegated-completion bubble text for the single-stream UI
- * (which no longer has an "Expand Details" button). Preserves full Markdown up to `maxChars`
- * (~1600 chars) without slicing content into invisible `details`, and truncates strictly on
- * Markdown-syntax-safe boundaries when exceeding the anti-flood ceiling.
+ * T-090 (ISS-016): Normalize bare POSIX local path Markdown links such as
+ * `[工单看板](/Users/demo/tasks.md:10)` into standard `file:///Users/demo/tasks.md#L10`
+ * so both backend link extraction and frontend click/copy fallback work consistently.
+ */
+export function normalizeBarePosixLinksInMarkdown(markdown: string): string {
+  if (!markdown) return "";
+  return markdown.replace(BARE_POSIX_LINK_RE, (_m, label: string, rawPath: string) => {
+    const lineMatch = /^(.*?):(\d+(?:-\d+)?)$/.exec(rawPath);
+    if (lineMatch) {
+      return `[${label}](file://${lineMatch[1]}#L${lineMatch[2]})`;
+    }
+    return `[${label}](file://${rawPath})`;
+  });
+}
+
+const CODEX_INTERMEDIATE_LEAD_RE =
+  /(?:我会逐笔|我先(?:查|看|核|去)|我找到[^\n。]{0,16}记录|初查发现|复核回来了|风控补证发现|正在核查|接下来我|先帮你|先查一下|排查发现)/u;
+
+function cleanProactiveFormattingArtifacts(text: string): string {
+  return text
+    .replace(/\r\n/g, "\n")
+    .replace(/[（(]\s*(?:`\s*`)+\s*[）)]/gu, "")
+    .replace(/(^|\s)`\s+`(?=\s|[，。；：！？、）)]|$)/gu, "$1")
+    .replace(/\n{3,}/g, "\n\n")
+    .trim();
+}
+
+function stripCodexThinkingDrafts(text: string): { text: string; stripped: boolean } {
+  const parts = text
+    .split(/\n[ \t]*---+[ \t]*\n/)
+    .map((p) => p.trim())
+    .filter(Boolean);
+  if (parts.length < 2) {
+    return { text, stripped: false };
+  }
+  const leadJoined = parts.slice(0, -1).join("\n");
+  const lastPart = parts[parts.length - 1];
+  if (/(?:方案|选项)\s*[A-D1-9]/iu.test(leadJoined) && /(?:方案|选项)\s*[A-D1-9]/iu.test(lastPart)) {
+    return { text, stripped: false };
+  }
+  if (!CODEX_INTERMEDIATE_LEAD_RE.test(leadJoined) || lastPart.length < 12) {
+    return { text, stripped: false };
+  }
+  return { text: lastPart, stripped: true };
+}
+
+/**
+ * T-073 & T-090 (ISS-015/016): Format proactive / guard / delegated-completion bubble text
+ * for the single-stream UI. Normalizes bare POSIX links, strips empty backtick artifacts &
+ * multi-step Codex `---` thinking lead-ins (keeping full text in `details`), and truncates
+ * strictly on Markdown-syntax-safe boundaries when exceeding the anti-flood ceiling.
  */
 export function formatProactiveBubbleText(
   rawText: string,
   maxChars = PROACTIVE_FULL_MAX_CHARS,
 ): { text: string; details?: string; truncated: boolean } {
-  const full = (rawText ?? "").trim().slice(0, 12_000);
+  const full = normalizeBarePosixLinksInMarkdown(
+    cleanProactiveFormattingArtifacts((rawText ?? "").trim().slice(0, 12_000)),
+  );
   if (!full) {
     return { text: "已处理完毕。", truncated: false };
   }
-  if (full.length <= maxChars) {
-    return { text: full, truncated: false };
+  const draftResult = stripCodexThinkingDrafts(full);
+  const candidate = draftResult.text;
+  if (candidate.length <= maxChars) {
+    return {
+      text: candidate,
+      ...(draftResult.stripped ? { details: full } : {}),
+      truncated: false,
+    };
   }
   return {
-    text: truncateSafeMarkdown(full, maxChars),
+    text: truncateSafeMarkdown(candidate, maxChars),
     details: full,
     truncated: true,
   };
@@ -120,6 +178,9 @@ const LOCAL_RESUME_RE =
 
 const MEMORY_OR_MUTE_SIGNAL_RE =
   /(?:停用了|不用赎回|不用提醒|别再提醒|不再提醒|别推了?|不再推|以后别推|不要再推|换[成成了]|我换\s*[A-Za-z0-9_.-]+\s*了|改用|以后按|记住|帮我记一下|忽略.*提醒|静音)/iu;
+// T-090 (ISS-017): Casual one-sentence status-resolution updates (e.g. "广发卡的年费我默认交了。农行金卡的年费也解决了。")
+const ORAL_STATUS_RESOLUTION_RE =
+  /(?:(?:已经?|都)?(?:解决了|处理好了|办妥了|搞定了|交\s*[了过]|还\s*[了清]|付\s*[了过]|续\s*[了过]|注销了|销卡了)|默认交\s*了?|不用(?:再)?管了)/iu;
 const PROFILE_RENAME_SIGNAL_RE =
   /(?:叫你|给你取名|给你起名|你以后叫|以后你就叫|以后叫我|平时叫我|称呼我)/iu;
 
@@ -349,11 +410,21 @@ export function classifyMessageTier(input: ClassifyMessageInput): RoutingDecisio
     };
   }
 
-  // 5. One-sentence memory update / mute old reminder / rename butler or user -> L1
+  // 5. One-sentence memory update / mute old reminder / oral status resolution / rename butler or user -> L1
+  const isOralStatusResolution =
+    Boolean(cleanText) &&
+    ORAL_STATUS_RESOLUTION_RE.test(cleanText) &&
+    !/[？?]/u.test(cleanText) &&
+    !TOOL_OR_ACTION_SIGNAL_RE.test(cleanText) &&
+    !WORKSPACE_EXEC_VERB_RE.test(cleanText) &&
+    !EXPLICIT_COMPANY_HANDOFF_RE.test(cleanText) &&
+    !EXPLICIT_PATH_URL_CMD_RE.test(cleanText);
   if (
     cleanText &&
     !isDeepAnalysisSignal(cleanText) &&
-    (MEMORY_OR_MUTE_SIGNAL_RE.test(cleanText) || PROFILE_RENAME_SIGNAL_RE.test(cleanText))
+    (MEMORY_OR_MUTE_SIGNAL_RE.test(cleanText) ||
+      PROFILE_RENAME_SIGNAL_RE.test(cleanText) ||
+      isOralStatusResolution)
   ) {
     const triggerCtx = findRecentTriggerContext(
       input.recentMessages,
@@ -652,11 +723,12 @@ export function doesAgentMatchExpectedConfig(
 
 export function extractInlineLinksFromMarkdown(markdown: string): ChatInlineLink[] {
   if (!markdown) return [];
+  const normalized = normalizeBarePosixLinksInMarkdown(markdown);
   const out: ChatInlineLink[] = [];
   const seen = new Set<string>();
   const re = /\[([^\]\n]{1,80})\]\(((?:https?:\/\/|paseo:\/\/agent\/|file:\/\/)[^\s)]+)\)/g;
   let match: RegExpExecArray | null;
-  while ((match = re.exec(markdown)) !== null) {
+  while ((match = re.exec(normalized)) !== null) {
     const label = match[1].trim();
     const url = match[2].trim();
     if (!label || !url || seen.has(url)) continue;
@@ -673,7 +745,7 @@ export function extractInlineLinksFromMarkdown(markdown: string): ChatInlineLink
 }
 
 const PLACEHOLDER_REPLY_RE =
-  /^(?:处理完成|已完成|已为你处理完毕|完成|好的|收到|done|ok|completed|（无文本记录）|\(no\s+text\))[。！!.\s]*$/iu;
+  /^(?:处理完成|已完成|已处理完毕|已为你处理完毕|任务已触发并处理|完成|好的|收到|done|ok|completed|（无文本记录）|\(no\s+text\))[。！!.\s]*$/iu;
 
 const STANDBY_ACK_NOISE_RE = /已就位[，,\s]*静默待命[。！!.\s]*$/u;
 
@@ -696,7 +768,7 @@ const COMPANY_INTERMEDIATE_CONTENT_RE =
   /(?:\[(?:DISPATCH|HANDOFF|GATE|HEARTBEAT|ESCALATE|BOARD DIRECTIVE)\]|READY_FOR_GATE|原子工单派发|工单交付|质量与风控门禁|正在(?:派工|自测|排查|审阅|修复)|(?:派工|自测|排查|审阅)中)/iu;
 
 const COORDINATOR_DISPATCH_ACK_ONLY_RE =
-  /(?:\[(?:DISPATCH|HANDOFF|GATE|HEARTBEAT|BOARD DIRECTIVE)\]|READY_FOR_GATE|原子工单派发|工单交付|质量与风控门禁|正在(?:派工|自测|排查|审阅|修复)|(?:派工|自测|排查|审阅)中|后台沉淀同步|已合入送审|终审层已就绪|已(?:立项|拆单|拆解|派单|派发|指派)[^\n。]{0,36}(?:部|组|岗|操作员|执行|跟进|处理)|已派[^\n。]{0,16}(?:组|部|岗)|已收到[^\n。]{0,16}(?:组|部|岗|跨项目转交)[^\n。]{0,24}(?:结论|核查|只读|回传)?|正在等待[^\n。]{0,24}(?:部|组|岗)|待[^\n。]{0,24}(?:门禁|验收|质控|红队)[^\n。]{0,16}汇报|待[^\n。]{0,20}(?:实证回传|复测终审|复核终审|终审))/iu;
+  /(?:\[(?:DISPATCH|HANDOFF|GATE|HEARTBEAT|BOARD DIRECTIVE)\]|READY_FOR_GATE|原子工单派发|工单交付|质量与风控门禁|正在(?:派工|自测|排查|审阅|修复)|(?:派工|自测|排查|审阅)中|后台沉淀同步|已合入送审|终审层已就绪|已(?:立项|拆单|拆解|派单|派发|指派)[^\n。]{0,36}(?:部|组|岗|操作员|执行|跟进|处理)|已(?:收到|登记|获|按)[^\n。]{0,28}(?:批准|放行|批示|指令)[^\n。]{0,28}(?:派|执行|落地)|并派[^\n。]{0,24}(?:组|部|岗|执行|核对|规范)|已在途(?:执行|处理|推进)|(?:当前(?:状态为)?|目前)[^\n。]{0,16}(?:发版执行中|执行中|尚未确认(?:上线|清理完成|推送|落地|生效))|(?:验收落地|完成后|执行完成)后(?:马上|立刻|立即|第一时间)?(?:回报|回传|同步)|已派[^\n。]{0,16}(?:组|部|岗)|已收到[^\n。]{0,16}(?:组|部|岗|跨项目转交)[^\n。]{0,24}(?:结论|核查|只读|回传)?|正在等待[^\n。]{0,24}(?:部|组|岗)|待[^\n。]{0,24}(?:门禁|验收|质控|红队)[^\n。]{0,16}汇报|待[^\n。]{0,20}(?:实证回传|复测终审|复核终审|终审))/iu;
 
 const GENERIC_SECTION_HEADING_RE =
   /^(?:总结|小结|概述|核心结论|结论|执行结果|处理结果|发版说明|发布说明|更新内容|变更摘要|summary|overview|conclusion|result|release\s+notes?)[：:\s]*$/iu;
@@ -789,7 +861,9 @@ export function evaluateWorkerTurnForStream(
   const isRelease = hasReleaseOrMilestoneSignal(rawText, title);
 
   if (input.pendingCoordinatorReport) {
-    if (COORDINATOR_DISPATCH_ACK_ONLY_RE.test(rawText)) {
+    // T-090 (ISS-015): Collapse Markdown links to plain labels before matching dispatch-ack patterns
+    const ackCheckText = rawText.replace(/\[([^\]\n]{1,80})\]\([^)\s]+\)/g, "$1");
+    if (COORDINATOR_DISPATCH_ACK_ONLY_RE.test(ackCheckText)) {
       return { shouldSync: false, reason: "company_intermediate_turn" };
     }
     if (isRelease) {

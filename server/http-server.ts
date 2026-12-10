@@ -27,6 +27,20 @@ import {
 } from "./sensors.ts";
 import type { BotStateStore, PersistedBotState } from "./storage.ts";
 
+export interface ExternalQueryInput {
+  channel?: string;
+  groupId?: string;
+  groupName?: string;
+  senderId?: string;
+  senderName?: string;
+  topic?: string;
+  messageId?: string;
+  text: string;
+  replyInstruction?: string;
+}
+
+export type ProjectDispatchMode = "read_only_qa" | "coordinator_prompt";
+
 export interface BotHttpServerHost {
   readonly settings: BotSettings;
   readonly paseo: PaseoApi | null;
@@ -83,6 +97,17 @@ export interface BotHttpServerHost {
     cwd?: string;
     suggestedAction?: string;
   }): Promise<{ ok: true; approvalId: string; shortCode: string }>;
+  dispatchToProjectCoordinator(input: {
+    targetCwd?: string;
+    prompt?: string;
+    mode?: ProjectDispatchMode;
+    externalQuery?: ExternalQueryInput;
+    dedupKey?: string;
+    sourceLabel?: string;
+  }): Promise<{
+    statusCode: 200 | 202 | 400 | 404 | 502 | 503;
+    body: Record<string, unknown>;
+  }>;
   ingestWebhookEmail(payload: WebhookEmailIngestPayload): Promise<{
     statusCode: 200 | 202 | 404;
     body: Record<string, unknown>;
@@ -414,6 +439,134 @@ export async function handleBotHttpRequest(
         typeof body.suggestedAction === "string" ? body.suggestedAction.trim() : undefined,
     });
     sendJson(201, result);
+    return;
+  }
+
+  if (
+    parsedUrl.pathname === "/api/project-dispatch" &&
+    (req.method ?? "POST").toUpperCase() === "POST"
+  ) {
+    if (
+      !host.settings.channelBridgeEnabled ||
+      !verifyBearerToken(
+        typeof req.headers.authorization === "string" ? req.headers.authorization : undefined,
+        host.settings.channelBridgeInboundToken,
+      )
+    ) {
+      sendJson(401, { ok: false, error: "Unauthorized" });
+      return;
+    }
+
+    const maxDispatchBytes = 128 * 1024;
+    const chunks: Buffer[] = [];
+    let totalBytes = 0;
+    for await (const chunk of req) {
+      const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+      totalBytes += buf.length;
+      if (totalBytes > maxDispatchBytes) {
+        res.setHeader("connection", "close");
+        sendJson(413, { ok: false, error: "Payload exceeds 128 KiB limit" });
+        req.resume();
+        return;
+      }
+      chunks.push(buf);
+    }
+
+    let body: Record<string, unknown>;
+    try {
+      const parsed = JSON.parse(Buffer.concat(chunks).toString("utf8")) as unknown;
+      if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+        sendJson(400, { ok: false, error: "Request body must be a JSON object" });
+        return;
+      }
+      body = parsed as Record<string, unknown>;
+    } catch {
+      sendJson(400, { ok: false, error: "Invalid JSON body" });
+      return;
+    }
+
+    const rawMode = typeof body.mode === "string" ? body.mode.trim() : "";
+    if (rawMode && rawMode !== "read_only_qa" && rawMode !== "coordinator_prompt") {
+      sendJson(400, {
+        ok: false,
+        error: "mode must be 'read_only_qa' or 'coordinator_prompt'",
+      });
+      return;
+    }
+    const mode: ProjectDispatchMode =
+      rawMode === "coordinator_prompt" ? "coordinator_prompt" : "read_only_qa";
+
+    const targetCwd = typeof body.targetCwd === "string" ? body.targetCwd.trim() : "";
+    const prompt = typeof body.prompt === "string" ? body.prompt.trim() : "";
+
+    let externalQuery: ExternalQueryInput | undefined;
+    if (body.externalQuery !== undefined) {
+      if (
+        !body.externalQuery ||
+        typeof body.externalQuery !== "object" ||
+        Array.isArray(body.externalQuery)
+      ) {
+        sendJson(400, { ok: false, error: "externalQuery must be a JSON object" });
+        return;
+      }
+      const eq = body.externalQuery as Record<string, unknown>;
+      const eqText = typeof eq.text === "string" ? eq.text.trim() : "";
+      if (!eqText) {
+        sendJson(400, { ok: false, error: "externalQuery.text is required" });
+        return;
+      }
+      const cleanOpt = (v: unknown, maxLen: number): string | undefined => {
+        if (typeof v !== "string") return undefined;
+        const t = v.trim();
+        return t ? t.slice(0, maxLen) : undefined;
+      };
+      externalQuery = {
+        channel: cleanOpt(eq.channel, 64),
+        groupId: cleanOpt(eq.groupId, 128),
+        groupName: cleanOpt(eq.groupName, 128),
+        senderId: cleanOpt(eq.senderId, 128),
+        senderName: cleanOpt(eq.senderName, 128),
+        topic: cleanOpt(eq.topic, 128),
+        messageId: cleanOpt(eq.messageId, 128),
+        text: eqText.slice(0, 16_000),
+        replyInstruction: cleanOpt(eq.replyInstruction, 800),
+      };
+    }
+
+    if (mode === "coordinator_prompt") {
+      if (!targetCwd || !prompt) {
+        sendJson(400, {
+          ok: false,
+          error: "targetCwd and prompt are required for mode='coordinator_prompt'",
+        });
+        return;
+      }
+    } else if (!externalQuery && !prompt) {
+      sendJson(400, {
+        ok: false,
+        error: "externalQuery.text or prompt is required for mode='read_only_qa'",
+      });
+      return;
+    }
+
+    const dedupKey =
+      typeof body.dedupKey === "string" && body.dedupKey.trim()
+        ? body.dedupKey.trim().slice(0, 200)
+        : undefined;
+    const sourceLabel =
+      typeof body.sourceLabel === "string" && body.sourceLabel.trim()
+        ? body.sourceLabel.trim().slice(0, 80)
+        : undefined;
+
+    const result = await host.dispatchToProjectCoordinator({
+      targetCwd: targetCwd || undefined,
+      prompt: prompt || undefined,
+      mode,
+      externalQuery,
+      dedupKey,
+      sourceLabel,
+    });
+    sendJson(result.statusCode, result.body);
     return;
   }
 

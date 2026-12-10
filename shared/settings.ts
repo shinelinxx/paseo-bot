@@ -6,7 +6,7 @@ export const BotSettingsSchema = z.object({
   wishSessionMode: z.enum(["per_wish", "shared_chief"]).default("per_wish"),
   butlerName: z.string().default("Paseo Bot"),
   userName: z.string().default(""),
-  fastProvider: z.string().default("antigravity/gemini-3.8-flash"),
+  fastProvider: z.string().default("antigravity/gemini-4-hydrogen"),
   fastFallbackProvider: z.string().default("antigravity/gemini-4-hydrogen"),
   fastThinking: z.string().default("low"),
   execProvider: z.string().default("antigravity/gemini-4-carbon"),

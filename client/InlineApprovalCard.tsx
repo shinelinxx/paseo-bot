@@ -82,6 +82,18 @@ const styles = StyleSheet.create({
     paddingVertical: 2,
     borderRadius: 999,
   },
+  headerRightGroup: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 6,
+  },
+  quoteMiniBtn: {
+    width: 24,
+    height: 24,
+    borderRadius: 999,
+    alignItems: "center",
+    justifyContent: "center",
+  },
   riskText: {
     fontSize: 11,
     fontWeight: "600",
@@ -201,6 +213,7 @@ export interface InlineApprovalCardProps {
   theme: PluginTheme;
   t: TranslateFn;
   onOpenAgent: (agentId: string) => void;
+  onQuote?: () => void;
 }
 
 export const InlineApprovalCard = memo(function InlineApprovalCard({
@@ -212,6 +225,7 @@ export const InlineApprovalCard = memo(function InlineApprovalCard({
   theme,
   t,
   onOpenAgent,
+  onQuote,
 }: InlineApprovalCardProps) {
   const toast = useToast();
   const resolveApproval = useRpc(resolveApprovalRpc);
@@ -405,10 +419,22 @@ export const InlineApprovalCard = memo(function InlineApprovalCard({
               {apr.title}
             </Text>
           </View>
-          <View style={[styles.riskBadge, { backgroundColor: theme.colors.surface2 }]}>
-            <Text style={[styles.riskText, { color: riskTone }]}>
-              {t(RISK_LABEL_KEYS[apr.riskLevel])}
-            </Text>
+          <View style={styles.headerRightGroup}>
+            <View style={[styles.riskBadge, { backgroundColor: theme.colors.surface2 }]}>
+              <Text style={[styles.riskText, { color: riskTone }]}>
+                {t(RISK_LABEL_KEYS[apr.riskLevel])}
+              </Text>
+            </View>
+            {!inDrawer && onQuote ? (
+              <Pressable
+                accessibilityRole="button"
+                accessibilityLabel={t("bubbleQuoteA11y")}
+                onPress={onQuote}
+                style={[styles.quoteMiniBtn, { backgroundColor: theme.colors.surface2 }]}
+              >
+                <Icon name="Reply" size={12} color={theme.colors.foregroundMuted} />
+              </Pressable>
+            ) : null}
           </View>
         </View>
 

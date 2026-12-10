@@ -167,6 +167,34 @@ export function shortenPathForDisplay(rawPath: string): string {
   return clean.replace(/^\/Users\/[^/]+/, "~").replace(/^\/home\/[^/]+/, "~");
 }
 
+export function formatQuoteSnippet(rawText: string, maxLen = 40): string {
+  const compact = rawText.replace(/\s+/gu, " ").trim();
+  if (!compact) return "";
+  if (compact.length <= maxLen) return compact;
+  return `${compact.slice(0, Math.max(1, maxLen - 1)).trimEnd()}…`;
+}
+
+export function resolveWorkspaceLabel(
+  cwd: string,
+  knownWorkspaces: ReadonlyArray<{ cwd: string; label: string }>,
+  fallbackTitle?: string,
+): string {
+  const cleanCwd = cwd.trim().replace(/\/+$/, "");
+  if (cleanCwd) {
+    const matched = knownWorkspaces.find(
+      (ws) => ws.cwd.trim().replace(/\/+$/, "") === cleanCwd,
+    );
+    if (matched?.label?.trim()) return matched.label.trim();
+  }
+  const cleanTitle = fallbackTitle?.trim();
+  if (cleanTitle) return cleanTitle;
+  if (cleanCwd) {
+    const base = cleanCwd.split(/[\\/]/).filter(Boolean).pop();
+    if (base) return base;
+  }
+  return cwd;
+}
+
 /**
  * Estimates whether a CSS color token represents a dark surface so bubbles and
  * avatars can pick the most legible theme surface token (`surface1` vs `surface2`).

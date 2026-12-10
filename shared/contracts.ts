@@ -216,6 +216,7 @@ export type NativeScheduleItem = z.output<typeof NativeScheduleSchema>;
 export const KnownWorkspaceSchema = z.object({
   cwd: z.string(),
   label: z.string(),
+  hasCoordinator: z.boolean().optional(),
 });
 export type KnownWorkspace = z.output<typeof KnownWorkspaceSchema>;
 
@@ -642,6 +643,7 @@ export const SendChatMessageInputSchema = z
     text: z.string().default(""),
     images: z.array(WishImageAttachmentSchema).max(MAX_ATTACHED_IMAGES).optional(),
     replyToMessageId: z.string().optional(),
+    pinnedProjectCwd: z.string().optional(),
     forceTier: z.enum(["L1", "L2", "L3"]).optional(),
     providerOverride: z.string().optional(),
     cwd: z.string().optional(),

@@ -476,6 +476,9 @@ export function registerBotAgentTools(
       { agent, paseo },
     ) {
       engine.attachPaseo(paseo);
+      // T-090 (ISS-014): Mark this turn reported immediately so agent.turn.after
+      // never fires a duplicate implicit Magic Link decision card for the same turn.
+      engine.markTurnReported(agent.id);
       const scoutMeta = engine.getScoutTriggerMeta(agent.id);
       const item = await engine.createApproval({
         title,
